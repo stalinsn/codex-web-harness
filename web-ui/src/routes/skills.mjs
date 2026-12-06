@@ -6,6 +6,7 @@ export function registerSkillRoutes(router, { localTools }) {
   const skills = localTools?.skills;
   if (!skills) return;
   router.get('/api/skills', async ({ res }) => json(res, 200, { skills: await skills.list() }));
+  router.get('/api/skills/discover', async ({ res }) => json(res, 200, await skills.discover()));
   router.post('/api/skills/import', async ({ req, res }) => json(res, 201, { skills: await skills.import(await readBody(req, 8 * 1024 * 1024)) }));
   router.post('/api/skills/sync', async ({ res }) => { await skills.sync(); return json(res, 200, { ok: true }); });
   router.get(new RegExp(`^/api/skills/${ID}$`), async ({ res, params: [id] }) => json(res, 200, { skill: await skills.get(id) }));

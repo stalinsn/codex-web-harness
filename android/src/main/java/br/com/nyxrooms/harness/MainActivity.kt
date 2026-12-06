@@ -1885,7 +1885,7 @@ class MainActivity : Activity() {
                 }
             }
             // Give up waiting on the accurate pass after a while: the live text stays.
-            if (voiceStage == 3 && System.currentTimeMillis() - voiceStageSince > 45_000) { finalizeServerVoice(null); return }
+            if (voiceStage == 3 && System.currentTimeMillis() - voiceStageSince > 150_000) { finalizeServerVoice(null); return } // refine + cleanup can take ~1 min on a cold start
             clock.postDelayed(this, if (voiceStage == 1) 900L else 600L)
         }
     }
@@ -1925,7 +1925,11 @@ class MainActivity : Activity() {
                 voiceHint = if (voiceAutoSendPending) "✨ Refinando antes de enviar… toque aqui ou em Enviar para mandar como está" else "✨ Refinando com o modelo preciso… toque aqui para manter o texto atual"
                 updateLive()
             }
-            3 -> if (refining == 0) finalizeServerVoice(text)
+            3 -> if (refining == 0) finalizeServerVoice(text) else {
+                val phase = if (data.str("phase") == "polish") "Pontuando" else "Refinando com o modelo preciso"
+                voiceHint = if (voiceAutoSendPending) "✨ $phase antes de enviar… toque aqui ou em Enviar para mandar como está" else "✨ $phase… toque aqui para manter o texto atual"
+                updateLive()
+            }
         }
     }
 
@@ -3267,7 +3271,34 @@ class MainActivity : Activity() {
             body.addView(ui.action("✎ Colar ou escrever um SKILL.md") { skillPaste { load() } }, ui.lp(MATCH, dp(42), top = 8))
             body.addView(ui.caption("Biblioteca"), ui.lp(top = 14, bottom = 6))
             body.addView(list)
-            load()
+            body.addView(ui.caption("Já instaladas nas contas"), ui.lp(top = 16, bottom = 4))
+            body.addView(ui.text("Skills que o Claude e o Codex já têm (da nuvem da conta ou instaladas à mão). Cada plataforma só usa as suas; trazer para a biblioteca permite levar uma skill para os outros agentes, com revisão.", 11.5f, C.TX3), ui.lp(bottom = 6))
+            val found = ui.column(); body.addView(found)
+            fun discover() {
+                request({ api.call("/api/skills/discover") }, onError = { found.removeAllViews(); found.addView(ui.text(it, 12f, C.RED)) }, scoped = false) { data ->
+                    if (!dialog.isShowing) return@request
+                    found.removeAllViews()
+                    data.optJSONArray("skills").objects().forEach { s ->
+                        val card = ui.card(C.CARD, C.LINE, 12, 10)
+                        val head = ui.row()
+                        head.addView(ui.text(s.str("name"), 13.5f, bold = true), ui.lp(0, WRAP, 1f))
+                        head.addView(ui.text(if (s.str("agent") == "claude") "Claude" else "Codex", 11f, C.TX3))
+                        card.addView(head)
+                        val notes = listOfNotNull(s.str("origin"), s.str("license").takeIf { it.isNotBlank() }, if (s.optBoolean("restricted")) "licença restrita: uso só na plataforma de origem" else null, s.str("needs").takeIf { it.isNotBlank() }?.let { "⚠ $it" }, if (s.optBoolean("inLibrary")) "já na biblioteca" else null)
+                        card.addView(ui.text(notes.joinToString(" · "), 11f, C.TX3), ui.lp(top = 2))
+                        if (!s.optBoolean("inLibrary") && !s.optBoolean("restricted")) card.addView(ui.action("Trazer para a biblioteca") {
+                            request({ api.call("/api/skills/import", obj("type" to "local", "path" to s.str("path"))).optJSONArray("skills").objects() }, scoped = false) { r ->
+                                ui.toast("Trazida — revise antes de ativar para outros agentes."); load(); discover()
+                                r.firstOrNull()?.let { skillReview(it.str("id")) { load() } }
+                            }
+                        }, ui.lp(MATCH, dp(38), top = 6))
+                        found.addView(card, ui.lp(bottom = 6))
+                    }
+                    val connectors = data.optJSONArray("connectors").objects()
+                    if (connectors.isNotEmpty()) found.addView(ui.text("Conectores e servidores MCP (presos ao login de cada plataforma; não dá para copiar): " + connectors.joinToString(", ") { "${it.str("name")} (${if (it.str("agent") == "claude") "Claude" else "Codex"})" }, 11f, C.TX3), ui.lp(top = 6))
+                }
+            }
+            load(); discover()
         }
     }
 

@@ -42,7 +42,7 @@ const integrationSessions = new IntegrationSessions(config.integrationsFile);
 const integrations = new IntegrationService({ auth, accounts, sessions: integrationSessions });
 const assets = new StaticAssets({ publicDir: config.publicDir, prefix: config.prefix, dev: config.dev });
 localTools = await new LocalTools({ emit }).load();
-setVoicePolisher((text) => localTools.cleanTranscript(text));
+setVoicePolisher((text) => localTools.cleanTranscript(text), () => { if (localTools.enabled('assistant') && localTools.enabled('voiceCleanup')) localTools.llm.warm('fast'); });
 localTools.skills = new SkillsLibrary({ tools: localTools, accounts });
 providerChat.skillsIndex = () => localTools.skills.promptIndex();
 localTools.skills.sync().catch((failure) => console.error('Não foi possível sincronizar as skills:', failure.message));

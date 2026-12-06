@@ -165,6 +165,8 @@ export class SkillsLibrary {
         if (!base.startsWith(resolve(join(work, 'x', top)))) throw error('Caminho inválido no link.');
         roots = await findSkillDirs(base);
         origin = { type: 'github', url: `https://github.com/${owner}/${repo}`, ref: ref || 'HEAD', path: sub, commit };
+      } else if (source.type === 'local') {
+        return await this.importLocal(String(source.path || ''));
       } else throw error('Fonte desconhecida.');
       if (!roots.length) throw error('Não encontrei nenhum SKILL.md.');
       const created = [];
@@ -287,6 +289,62 @@ export class SkillsLibrary {
       }
     }
     this.tools?.log?.({ tool: 'skills', task: `sincronizar ${skills.length} skill(s)`, ms: 0, ok: true });
+  }
+
+  // ── Discovery: what the agents already have (cloud-synced or installed by hand) ──
+
+  async #scanFolder(root, origin, agent, managed = true) {
+    const out = [];
+    for (const entry of await readdir(root, { withFileTypes: true }).catch(() => [])) {
+      if (!entry.isDirectory()) continue;
+      const dir = join(root, entry.name);
+      if (managed && await stat(join(dir, MARK)).catch(() => null)) continue; // ours
+      const text = await readFile(join(dir, 'SKILL.md'), 'utf8').catch(() => null);
+      if (text === null) continue;
+      const fm = frontmatter(text);
+      const license = (await readFile(join(dir, 'LICENSE.txt'), 'utf8').catch(() => '')).trim().split('\n')[0].trim().slice(0, 60);
+      const needs = /mcp__[a-z]|computer[_ -]use|Claude in Chrome|built-in browser|Claude_Browser|Claude Docs|docs connector/iu.test(text) ? 'Depende de ferramentas próprias da plataforma de origem' : '';
+      const open = /apache|mit license|bsd|mozilla|isc license/iu.test(license);
+      const restricted = Boolean(license) && !open;
+      out.push({ name: slug(fm.name || entry.name), description: String(fm.description || '').slice(0, 300), origin, agent, path: dir, license, needs, restricted });
+    }
+    return out;
+  }
+
+  /** Skills already present in the agents' folders that the Harness does not manage yet. */
+  async discover() {
+    const found = [];
+    for (const account of this.accounts?.registry?.accounts || []) {
+      if (account.provider !== 'claude-code' || !account.dir) continue;
+      found.push(...await this.#scanFolder(join(account.dir, 'skills'), `Instalada à mão (${account.label})`, 'claude'));
+      for (const bucket of await readdir(join(account.dir, 'skills', 'synced'), { withFileTypes: true }).catch(() => [])) {
+        if (bucket.isDirectory() && !bucket.name.startsWith('.')) found.push(...await this.#scanFolder(join(account.dir, 'skills', 'synced', bucket.name), `Sincronizada da conta claude.ai (${account.label})`, 'claude', false));
+      }
+    }
+    found.push(...await this.#scanFolder(join(config.codexHome, 'skills'), 'Instalada à mão (Codex)', 'codex'));
+    found.push(...await this.#scanFolder(join(config.codexHome, 'skills', '.system'), 'Do sistema (Codex / OpenAI)', 'codex', false));
+    const library = new Set((await this.list()).map((s) => s.name));
+    const seen = new Set();
+    const skills = found.filter((s) => { const key = `${s.agent}:${s.name}`; if (seen.has(key)) return false; seen.add(key); return true; })
+      .map((s) => ({ ...s, inLibrary: library.has(s.name) }));
+    // Connectors/plugins are tied to each vendor's cloud login: listed for information only.
+    const connectors = [];
+    for (const name of await readdir(join(config.codexHome, 'plugins', 'cache', 'openai-curated-remote')).catch(() => [])) connectors.push({ name, agent: 'codex', origin: 'Conector da conta ChatGPT' });
+    const toml = await readFile(join(config.codexHome, 'config.toml'), 'utf8').catch(() => '');
+    for (const m of toml.matchAll(/^\[mcp_servers\.([^\]]+)\]/gmu)) connectors.push({ name: m[1], agent: 'codex', origin: 'Servidor MCP (config do Codex)' });
+    for (const account of this.accounts?.registry?.accounts || []) {
+      if (account.provider !== 'claude-code' || !account.dir) continue;
+      try { const d = JSON.parse(await readFile(join(account.dir, '.claude.json'), 'utf8')); for (const name of Object.keys(d.mcpServers || {})) connectors.push({ name, agent: 'claude', origin: `Servidor MCP (${account.label})` }); } catch { /* none */ }
+    }
+    return { skills, connectors };
+  }
+
+  /** Brings a discovered skill into the library (quarantine + review like any import). */
+  async importLocal(path) {
+    const { skills } = await this.discover();
+    const match = skills.find((s) => s.path === path);
+    if (!match) throw error('Essa skill não está entre as encontradas nas contas.', 404);
+    return [await this.#store(match.path, { type: 'account', agent: match.agent, origin: match.origin, path: match.path, license: match.license })];
   }
 
   // ── For agents without native skills ──

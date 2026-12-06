@@ -70,6 +70,9 @@ export class LocalLlm {
     this.idleTimer.unref();
   }
 
+  /** Loads a model ahead of time (e.g. when dictation starts) unless another job is using the server. */
+  warm(modelId = '') { if (!this.busy && !this.queue.length) this.#ensure(modelId).then(() => this.#touch(), () => {}); }
+
   async #ensure(modelId = '') {
     // A job may ask for a specific model (e.g. the fast one for bulk reading); otherwise the setting wins.
     const model = (modelId && LLM_MODELS[modelId]) || this.wantedModel();

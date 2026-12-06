@@ -178,7 +178,8 @@ export function cancelTranscription(id) {
 const sessions = new Map();
 const MAX_CHUNKS = 2500; // long meetings (minutes mode) send many chunks
 let polisher = null; // (text) => Promise<string>: punctuation/cleanup by the local assistant
-export function setVoicePolisher(fn) { polisher = typeof fn === 'function' ? fn : null; }
+export function setVoicePolisher(fn, warm = null) { polisher = typeof fn === 'function' ? fn : null; polisherWarm = typeof warm === 'function' ? warm : null; }
+let polisherWarm = null;
 
 /** Once every chunk has its final text, the local assistant tidies the whole transcript. */
 function maybePolish(session) {
@@ -197,6 +198,7 @@ export async function createVoiceSession() {
   const session = { id: randomUUID(), chunks: new Map(), fastChain: Promise.resolve(), refining: false, touchedAt: Date.now(), finished: false };
   sessions.set(session.id, session);
   warmVoice();
+  polisherWarm?.(); // the cleanup model loads while the user is still talking
   return { id: session.id };
 }
 
@@ -303,6 +305,7 @@ export function getVoiceSession(id) {
   const seconds = list.reduce((sum, c) => sum + (c.pcm ? c.pcm.length / 32000 : 0), 0) + (session.refinedSeconds || 0);
   return {
     id, finished: session.finished, duration: seconds,
+    phase: list.some((c) => !c.fastDone) ? 'live' : list.some((c) => !c.bestDone) ? 'refine' : session.polishing ? 'polish' : 'done',
     pending: list.filter((c) => !c.fastDone).length, // live text still missing
     // Accurate text (and the final cleanup) still missing.
     refining: list.filter((c) => !c.bestDone).length + (session.polishing || (session.finished && polisher && session.polished == null && list.length && list.every((c) => c.bestDone)) ? 1 : 0),

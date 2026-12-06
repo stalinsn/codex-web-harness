@@ -368,7 +368,7 @@ async function startDictation(btn) {
     recorder.stop();
     btn.disabled = true; btn.textContent = '⏳ Transcrevendo…';
     let data = null; let shimmer = false;
-    const deadline = Date.now() + 60_000;
+    const deadline = Date.now() + 150_000; // refine + cleanup can take ~1 min on a cold start
     while (Date.now() < deadline) {
       await sleep(700);
       data = await session.poll().catch(() => null);
@@ -587,7 +587,8 @@ export async function skillsManager() {
     <div class="lt-caption">Importar</div>
     <div class="lt-row"><input class="lt-input lt-gh" placeholder="Link do GitHub: https://github.com/dono/repo/tree/main/pasta" style="flex:1"><span class="lt-gh-btn"></span></div>
     <div class="lt-row lt-import-more"></div>
-    <div class="lt-caption">Biblioteca</div><div class="lt-skill-list"><p class="lt-muted">Carregando…</p></div>`;
+    <div class="lt-caption">Biblioteca</div><div class="lt-skill-list"><p class="lt-muted">Carregando…</p></div>
+    <div class="lt-caption">Já instaladas nas contas</div><p class="lt-muted">Skills que o Claude e o Codex já têm (da nuvem da conta ou instaladas à mão). Cada plataforma só usa as suas; trazer para a biblioteca permite levar uma skill para os outros agentes — com revisão.</p><div class="lt-discover"><p class="lt-muted">Procurando…</p></div>`;
   const gh = body.querySelector('.lt-gh');
   const imported = (list) => { toast(`${list.length} skill(s) importada(s) — revise antes de ativar.`); render(); if (list.length === 1) review(list[0].id, render); };
   body.querySelector('.lt-gh-btn').append(button('Importar', async (event) => {
@@ -627,6 +628,31 @@ export async function skillsManager() {
     }
   }
   render();
+  discover();
+  async function discover() {
+    const box = body.querySelector('.lt-discover');
+    const data = await api('/api/skills/discover').catch((e) => ({ error: e.message }));
+    if (!el.open) return;
+    if (data.error) { box.innerHTML = `<p class="lt-error">${esc(data.error)}</p>`; return; }
+    box.replaceChildren();
+    const agentName = { claude: 'Claude', codex: 'Codex' };
+    for (const s of data.skills) {
+      const card = document.createElement('div'); card.className = 'lt-card';
+      card.innerHTML = `<div class="lt-card-head"><strong>${esc(s.name)}</strong><span class="lt-badge">${agentName[s.agent] || s.agent}</span>${s.inLibrary ? '<span class="lt-badge approved">Na biblioteca</span>' : ''}</div>
+        <p class="lt-muted">${esc(s.description || '')}</p><p class="lt-muted">${esc(s.origin)}${s.license ? ` · ${esc(s.license)}` : ''}${s.restricted ? ' · <strong>licença restrita: uso só na plataforma de origem</strong>' : ''}${s.needs ? ` · ⚠ ${esc(s.needs)}` : ''}</p>`;
+      if (!s.inLibrary && !s.restricted) card.append(button('Trazer para a biblioteca', async (event) => {
+        event.target.disabled = true;
+        try { const r = await api('/api/skills/import', { method: 'POST', body: JSON.stringify({ type: 'local', path: s.path }) }); toast('Trazida — revise antes de ativar para outros agentes.'); render(); discover(); review(r.skills[0].id, render); }
+        catch (e) { toast(e.message, 'error'); event.target.disabled = false; }
+      }, { small: true }));
+      box.append(card);
+    }
+    if (data.connectors.length) {
+      const p = document.createElement('p'); p.className = 'lt-muted';
+      p.innerHTML = `<strong>Conectores e servidores MCP</strong> (ficam presos ao login de cada plataforma; não dá para copiar): ${data.connectors.map((c) => `${esc(c.name)} <small>(${agentName[c.agent]})</small>`).join(', ')}`;
+      box.append(p);
+    }
+  }
 }
 
 function pasteSkill(done) {

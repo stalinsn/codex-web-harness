@@ -125,7 +125,7 @@ export class LocalTools {
     if (!source || source.split(/\s+/u).length < 4 || source.length > 3000 || !this.enabled('assistant') || !this.enabled('voiceCleanup')) return source; // long recordings (minutes) skip the cleanup pass
     try {
       const cleaned = await this.llm.complete({
-        priority: 'interactive', task: 'limpar transcrição', maxTokens: Math.min(1200, source.length),
+        priority: 'interactive', task: 'limpar transcrição', maxTokens: Math.min(1200, source.length), model: 'fast', // speed matters here
         system: 'Você revisa transcrições de voz em português do Brasil.',
         prompt: `Corrija esta transcrição de voz: pontue, remova hesitações (é, né, então assim, tipo) e repetições acidentais, corrija palavras técnicas mal ouvidas quando o contexto deixar claro. Não resuma, não responda ao pedido, não acrescente nada. Responda só com o texto corrigido.\n\n${source}`,
       });
