@@ -342,7 +342,7 @@ class MainActivity : Activity() {
         panel.addView(ui.text(message.ifBlank { "Toque no sensor ou use o botão abaixo para entrar." }, 14f, if (message.isBlank()) C.TX2 else C.TX).apply { gravity = Gravity.CENTER }, ui.lp(bottom = 16))
         panel.addView(ui.action("Entrar com digital", primary = true) { unlockWithBiometric() }, ui.lp(MATCH, dp(54), bottom = 8))
         panel.addView(ui.action("Usar senha e código") {
-            AlertDialog.Builder(this).setTitle("Entrar com senha?").setMessage("A sessão salva neste aparelho será removida. Depois entre com sua senha e o código enviado por e-mail.")
+            HDialog(this).setTitle("Entrar com senha?").setMessage("A sessão salva neste aparelho será removida. Depois entre com sua senha e o código enviado por e-mail.")
                 .setPositiveButton("Entrar") { _, _ -> NotifyService.stop(this); api.clear(); login() }.setNegativeButton("Cancelar", null).show()
         }, ui.lp(MATCH, dp(46)))
         // Ask for the fingerprint right away on a fresh lock screen; after an error/cancel, wait for a tap.
@@ -352,7 +352,7 @@ class MainActivity : Activity() {
     private fun offerBiometric() {
         if (api.biometricEnabled() || !biometricAvailable() || prefs.getBoolean("biometricOffered", false)) return
         prefs.edit().putBoolean("biometricOffered", true).apply()
-        AlertDialog.Builder(this).setTitle("Entrar com digital?")
+        HDialog(this).setTitle("Entrar com digital?")
             .setMessage("Na próxima vez, o app abre com sua digital em vez de pedir senha e código. Você pode mudar isso em Visão geral › menu.")
             .setPositiveButton("Ativar") { _, _ -> enableBiometric() }.setNegativeButton("Agora não", null).show()
     }
@@ -803,7 +803,7 @@ class MainActivity : Activity() {
         contextBox.setOnClickListener {
             val fmt = java.text.NumberFormat.getIntegerInstance(Locale("pt", "BR"))
             val details = if (valid) "${fmt.format(used.toLong())} de ${fmt.format(capacity.toLong())} tokens usados; ${fmt.format((capacity - used).coerceAtLeast(0.0).toLong())} restantes. É uma estimativa do último turno e inclui instruções e ferramentas." else if (isLocal()) "Aguardando uma leitura de contexto da conta que está respondendo. Ela pode não estar disponível para este provedor ou após reiniciar o servidor." else "Aguardando uma leitura de tokens do servidor para esta conversa."
-            AlertDialog.Builder(this).setTitle("Uso do contexto").setMessage(details).setPositiveButton("Entendi", null).show()
+            HDialog(this).setTitle("Uso do contexto").setMessage(details).setPositiveButton("Entendi", null).show()
         }
     }
 
@@ -847,7 +847,7 @@ class MainActivity : Activity() {
         if (mode == accessMode) return
         val id = threadId
         val explanation = if (mode == "automatic") "Comandos podem ser executados sem confirmação. Pedidos pendentes podem ser liberados; as permissões completas valem no próximo turno." else "Os próximos pedidos exigirão aprovação quando necessário. O turno atual conserva as permissões com que começou."
-        AlertDialog.Builder(this).setTitle(if (mode == "automatic") "Ativar modo automático?" else "Pedir aprovação?").setMessage(explanation)
+        HDialog(this).setTitle(if (mode == "automatic") "Ativar modo automático?" else "Pedir aprovação?").setMessage(explanation)
             .setPositiveButton("Confirmar") { _, _ ->
                 request({ api.call("/api/threads/${enc(id)}/access-mode", obj("mode" to mode)) }) { result ->
                     if (threadId == id) { accessMode = result.str("mode"); dialog.dismiss(); settingsSheet(); readHistory(silent = true) }
@@ -1424,7 +1424,7 @@ class MainActivity : Activity() {
 
     private fun interrupt() {
         if (threadId.isEmpty()) return
-        AlertDialog.Builder(this).setTitle("Parar a execução?").setMessage("O agente para no ponto em que está. O que já foi feito continua feito.")
+        HDialog(this).setTitle("Parar a execução?").setMessage("O agente para no ponto em que está. O que já foi feito continua feito.")
             .setPositiveButton("Parar") { _, _ -> request({ api.call("/api/threads/${enc(threadId)}/interrupt", JSONObject()) }) { readHistory() } }
             .setNegativeButton("Continuar", null).show()
     }
@@ -1452,7 +1452,7 @@ class MainActivity : Activity() {
             }
             menuOption(body, "Arquivar", "Retirar da lista de conversas recentes") {
                 dialog.dismiss()
-                AlertDialog.Builder(this).setTitle("Arquivar conversa?").setMessage("Você poderá encontrá-la em conversas arquivadas.")
+                HDialog(this).setTitle("Arquivar conversa?").setMessage("Você poderá encontrá-la em conversas arquivadas.")
                     .setPositiveButton("Arquivar") { _, _ -> request({ api.call("/api/threads/${enc(id)}/archive", JSONObject()) }) { ui.toast("Conversa arquivada."); if (threadId == id) { threadId = ""; threadTitle = ""; saveThread(); show(TAB_PROJECTS) } } }
                     .setNegativeButton("Cancelar", null).show()
             }
@@ -1471,7 +1471,7 @@ class MainActivity : Activity() {
     }
 
     private fun deleteThread(id: String, title: String) {
-        AlertDialog.Builder(this).setTitle("Excluir conversa?").setMessage("\"${title.take(80)}\" e as mensagens dela serão apagadas. Não dá para desfazer.")
+        HDialog(this).setTitle("Excluir conversa?").setMessage("\"${title.take(80)}\" e as mensagens dela serão apagadas. Não dá para desfazer.")
             .setPositiveButton("Excluir") { _, _ ->
                 request({ api.call("/api/threads/${enc(id)}/delete", method = "DELETE") }) {
                     ui.toast("Conversa excluída.")
@@ -1489,7 +1489,7 @@ class MainActivity : Activity() {
 
     private fun renameThread(id: String, current: String, done: (String) -> Unit) {
         val input = ui.field("Nome da conversa").apply { setText(current) }
-        AlertDialog.Builder(this).setTitle("Renomear").setView(FrameLayout(this).apply { setPadding(dp(20), dp(8), dp(20), 0); addView(input) })
+        HDialog(this).setTitle("Renomear").setView(FrameLayout(this).apply { setPadding(dp(20), dp(8), dp(20), 0); addView(input) })
             .setPositiveButton("Salvar") { _, _ ->
                 val name = input.text.toString().trim()
                 if (name.isNotEmpty()) request({ api.call("/api/threads/${enc(id)}/rename", obj("name" to name)) }) { done(name) }
@@ -1771,7 +1771,7 @@ class MainActivity : Activity() {
     private val voicePoll = object : Runnable {
         override fun run() {
             if (voiceStage == 0) return
-            if (voiceUploadError.isNotEmpty()) { val m = voiceUploadError; cancelServerVoice(); AlertDialog.Builder(this@MainActivity).setTitle("Não consegui transcrever").setMessage("$m\n\nVocê pode usar o ditado do Google no menu de voz.").setPositiveButton("OK", null).show(); return }
+            if (voiceUploadError.isNotEmpty()) { val m = voiceUploadError; cancelServerVoice(); HDialog(this@MainActivity).setTitle("Não consegui transcrever").setMessage("$m\n\nVocê pode usar o ditado do Google no menu de voz.").setPositiveButton("OK", null).show(); return }
             val s = streamer
             if (voiceStage == 1 && s != null) {
                 val sec = s.elapsedMs / 1000
@@ -2275,12 +2275,8 @@ class MainActivity : Activity() {
     private fun transcribeRecording(file: java.io.File, send: Boolean, voiceThread: String, voiceDraft: String) {
         transcribingThread = voiceThread
         prefs.edit().putString("pendingVoicePath", file.absolutePath).putString("pendingVoiceThread", voiceThread).putString("pendingVoiceDraft", voiceDraft).putBoolean("pendingVoiceSend", send).apply()
-        val waitView = ui.column().apply { setPadding(dp(24), dp(16), dp(24), dp(20)); gravity = Gravity.CENTER_HORIZONTAL }
-        waitView.addView(ProgressBar(this@MainActivity), ui.lp(dp(48), dp(48), bottom = 14))
-        waitView.addView(ui.text("Transcrevendo áudio…", 16f, C.TX, bold = true))
-        waitView.addView(ui.text("Aguarde. O tempo depende da duração do áudio e do servidor.", 12.5f, C.TX2).apply { gravity = Gravity.CENTER }, ui.lp(top = 8))
-        val waiting = AlertDialog.Builder(this).setView(waitView).setCancelable(false).create()
-        waiting.setCanceledOnTouchOutside(false); waiting.show()
+        // Runs in the background (tray); the text lands in the right conversation's draft when ready.
+        val tjob = startJob("Transcrever áudio")
         worker.execute {
             val result = runCatching {
                 val data = android.util.Base64.encodeToString(file.readBytes(), android.util.Base64.NO_WRAP)
@@ -2296,8 +2292,8 @@ class MainActivity : Activity() {
             }
             runOnUiThread {
                 transcribingThread = null
+                dismissJob(tjob)
                 if (isFinishing || isDestroyed) return@runOnUiThread
-                waiting.dismiss()
                 result.onSuccess { text ->
                     file.delete(); prefs.edit().remove("pendingVoicePath").remove("pendingVoiceThread").remove("pendingVoiceDraft").remove("pendingVoiceSend").apply()
                     if (tab == TAB_CHAT && threadId == voiceThread && draftKey() == voiceDraft) {
@@ -2308,14 +2304,14 @@ class MainActivity : Activity() {
                         val old = prefs.getString(voiceDraft, "").orEmpty().trim()
                         prefs.edit().putString(voiceDraft, listOf(old, text).filter { it.isNotEmpty() }.joinToString(" ")).apply()
                         if (voiceThread.isEmpty()) {
-                            AlertDialog.Builder(this).setTitle("Transcrição concluída").setMessage(text)
+                            HDialog(this).setTitle("Transcrição concluída").setMessage(text)
                                 .setPositiveButton("Copiar texto") { _, _ -> (getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager).setPrimaryClip(android.content.ClipData.newPlainText("Transcrição", text)); ui.toast("Texto copiado.") }
                                 .setNegativeButton("Fechar", null).show()
                         } else ui.toast("Transcrição salva no rascunho da conversa.")
                     }
                 }.onFailure { error ->
                     if (error is SessionExpired) { login(error.message.orEmpty()); ui.toast("O áudio ficou guardado no cache do app.") }
-                    else AlertDialog.Builder(this).setTitle("Não consegui transcrever").setMessage("${error.message ?: "Falha de conexão."}\n\nA gravação está preservada neste aparelho.")
+                    else HDialog(this).setTitle("Não consegui transcrever").setMessage("${error.message ?: "Falha de conexão."}\n\nA gravação está preservada neste aparelho.")
                         .setPositiveButton("Tentar novamente") { _, _ -> transcribeRecording(file, send, voiceThread, voiceDraft) }
                         .setNegativeButton("Descartar áudio") { _, _ -> file.delete(); prefs.edit().remove("pendingVoicePath").remove("pendingVoiceThread").remove("pendingVoiceDraft").remove("pendingVoiceSend").apply() }.setCancelable(false).show()
                 }
@@ -2455,18 +2451,17 @@ class MainActivity : Activity() {
 
     private fun installUpdate(release: JSONObject) {
         if (!updater.canInstall()) {
-            AlertDialog.Builder(this).setTitle("Permitir atualizações do app")
+            HDialog(this).setTitle("Permitir atualizações do app")
                 .setMessage("Para instalar a nova versão sem passar pelo navegador, o Android precisa que você permita que o Codex Harness instale apps. Ative a opção e volte aqui.")
                 .setPositiveButton("Abrir configurações") { _, _ -> updater.openInstallPermission() }
                 .setNegativeButton("Depois", null).show()
             return
         }
-        val status = ui.text("Baixando a versão ${release.str("versionName")}… 0%", 14f, C.TX2).apply { setPadding(dp(24), dp(18), dp(24), dp(8)) }
-        val dialog = AlertDialog.Builder(this).setTitle("Atualizando").setView(status).setCancelable(false).show()
+        val ujob = startJob("Baixar versão ${release.str("versionName")}")
         worker.execute {
-            val result = runCatching { updater.downloadAndInstall(release) { p -> runOnUiThread { status.text = "Baixando a versão ${release.str("versionName")}… $p%" } } }
+            val result = runCatching { updater.downloadAndInstall(release) { p -> jobUpdate(ujob, p, "Baixando") } }
             runOnUiThread {
-                dialog.dismiss()
+                dismissJob(ujob)
                 result.onSuccess { ui.toast("Confirme a instalação na janela do Android.") }
                 result.onFailure { ui.toast(it.message ?: "A atualização falhou.") }
             }
@@ -2614,12 +2609,100 @@ class MainActivity : Activity() {
     private fun fullscreen(build: (FrameLayout, Dialog) -> Unit) {
         val dialog = Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
         val frame = FrameLayout(this).apply { setBackgroundColor(0xf2050608.toInt()) }
+        Overlay.track(frame)
         build(frame, dialog)
         frame.addView(ui.text("✕", 20f, Color.WHITE).apply {
             setPadding(dp(16), dp(12), dp(16), dp(12)); contentDescription = "Fechar"; setOnClickListener { dialog.dismiss() }
         }, FrameLayout.LayoutParams(WRAP, WRAP, Gravity.TOP or Gravity.END))
         dialog.setContentView(frame)
         dialog.show()
+    }
+
+    // ───────────────────────── Background jobs (design system: never block the app) ─────────────────────────
+    // Long operations run in the background: a small tray shows their progress on top of whatever
+    // screen is open, and an in-app snackbar offers "Abrir" when each one finishes.
+
+    private class BgJob(val id: Int, val title: String) {
+        @Volatile var progress = -1 // -1 indeterminate, 0..100
+        @Volatile var note = ""
+        @Volatile var state = "running" // running | done | failed
+        var open: (() -> Unit)? = null
+        val startedAt = System.currentTimeMillis()
+    }
+    private val bgJobs = mutableListOf<BgJob>()
+    private var bgSeq = 0
+    private var tray: LinearLayout? = null
+
+    private fun startJob(title: String): BgJob {
+        val job = BgJob(++bgSeq, title)
+        synchronized(bgJobs) { bgJobs.add(job) }
+        haptic()
+        ui.toast("$title em segundo plano — pode continuar usando o app.")
+        refreshTray()
+        return job
+    }
+
+    private fun jobUpdate(job: BgJob, progress: Int = job.progress, note: String = job.note) {
+        job.progress = progress; job.note = note
+        runOnUiThread { refreshTray() }
+    }
+
+    private fun jobFinish(job: BgJob, ok: Boolean, message: String, open: (() -> Unit)? = null) {
+        job.state = if (ok) "done" else "failed"; job.note = message; job.open = open
+        runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            haptic(if (ok) HapticFeedbackConstants.CONFIRM.takeIf { Build.VERSION.SDK_INT >= 30 } ?: HapticFeedbackConstants.LONG_PRESS else HapticFeedbackConstants.LONG_PRESS)
+            if (ok && open != null) ui.snack("✓ ${job.title}: $message", "Abrir") { open(); dismissJob(job) }
+            else ui.toast(if (ok) "✓ ${job.title}: $message" else "✕ ${job.title}: $message")
+            refreshTray()
+        }
+    }
+
+    private fun dismissJob(job: BgJob) { synchronized(bgJobs) { bgJobs.remove(job) }; refreshTray() }
+
+    /** Floating pill with the running jobs; tap opens the list. Re-attached to the topmost layer. */
+    private fun refreshTray() {
+        val running = synchronized(bgJobs) { bgJobs.filter { it.state == "running" } }
+        val finished = synchronized(bgJobs) { bgJobs.filter { it.state != "running" } }
+        val host = Overlay.top(this)
+        val pill = tray ?: ui.row().apply {
+            background = ui.shape(0xff1c2030.toInt(), 22, 1, 0xff3d4383.toInt()); setPadding(dp(14), dp(9), dp(16), dp(9)); elevation = dp(8).toFloat()
+            setOnClickListener { jobsSheet() }
+        }.also { tray = it }
+        if (running.isEmpty() && finished.isEmpty()) { (pill.parent as? ViewGroup)?.removeView(pill); return }
+        pill.removeAllViews()
+        if (running.isNotEmpty()) {
+            pill.addView(ProgressBar(this).apply { isIndeterminate = true }, ui.lp(dp(16), dp(16), end = 8))
+            val first = running.first()
+            pill.addView(ui.text(if (running.size == 1) "${first.title}${if (first.progress in 1..99) " · ${first.progress}%" else ""}" else "${running.size} tarefas em andamento", 12.5f, C.TX, bold = true))
+        } else {
+            pill.addView(ui.text("✓ ${finished.size} pronta${if (finished.size > 1) "s" else ""} · ver", 12.5f, C.GREEN, bold = true))
+        }
+        if (pill.parent !== host) {
+            (pill.parent as? ViewGroup)?.removeView(pill)
+            host.addView(pill, FrameLayout.LayoutParams(WRAP, WRAP, Gravity.BOTTOM or Gravity.END).apply { setMargins(0, 0, dp(14), dp(150)) })
+        }
+    }
+
+    private fun jobsSheet() {
+        ui.sheet("Tarefas em segundo plano") { body, dialog ->
+            val list = synchronized(bgJobs) { bgJobs.toList() }.reversed()
+            if (list.isEmpty()) body.addView(ui.text("Nenhuma tarefa.", 13f, C.TX3))
+            list.forEach { job ->
+                val card = ui.card(C.CARD, C.LINE, 14, 12)
+                val head = ui.row()
+                head.addView(ui.text(job.title, 14f, bold = true), ui.lp(0, WRAP, 1f))
+                head.addView(ui.text(when (job.state) { "running" -> if (job.progress in 0..100) "${job.progress}%" else "em andamento"; "done" -> "pronta"; else -> "falhou" }, 12f, when (job.state) { "done" -> C.GREEN; "failed" -> C.RED; else -> C.LAV }))
+                card.addView(head)
+                if (job.note.isNotBlank()) card.addView(ui.text(job.note, 12f, C.TX2), ui.lp(top = 4))
+                if (job.state == "running") card.addView(ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100; isIndeterminate = job.progress !in 0..100; if (job.progress in 0..100) progress = job.progress }, ui.lp(MATCH, WRAP, top = 6))
+                val row = ui.row()
+                job.open?.let { open -> row.addView(ui.action("Abrir", primary = true) { dialog.dismiss(); open(); dismissJob(job) }, ui.lp(WRAP, dp(38), end = 8)) }
+                if (job.state != "running") row.addView(ui.action("Dispensar") { dismissJob(job); dialog.dismiss(); if (synchronized(bgJobs) { bgJobs.isNotEmpty() }) jobsSheet() }, ui.lp(WRAP, dp(38)))
+                if (row.childCount > 0) card.addView(row, ui.lp(top = 8))
+                body.addView(card, ui.lp(bottom = 8))
+            }
+        }
     }
 
     // ───────────────────────── Image kit (local tools) ─────────────────────────
@@ -2644,50 +2727,30 @@ class MainActivity : Activity() {
     }
 
     private fun runImageTool(op: String, name: String, load: () -> ByteArray, quality: String = "fast") {
-        val title = mapOf("remove-bg" to "Removendo o fundo", "upscale" to "Ampliando 4×", "ocr" to "Lendo o texto")[op] ?: "Processando"
-        val box = ui.column().apply { setPadding(dp(24), dp(18), dp(24), dp(8)) }
-        val label = ui.text("$title…", 15f, C.TX, bold = true)
-        val note = ui.text(if (op == "upscale") "Pode levar de segundos a 1–2 min, conforme o tamanho." else "Rodando na sua VPS, sem gastar créditos.", 12f, C.TX2)
-        val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { isIndeterminate = true; max = 100 }
-        box.addView(label); box.addView(note, ui.lp(top = 6)); box.addView(bar, ui.lp(MATCH, WRAP, top = 14))
-        var cancelled = false
-        val waiting = AlertDialog.Builder(this).setView(box).setNegativeButton("Fechar") { _, _ -> cancelled = true }.setCancelable(false).show()
+        val title = mapOf("remove-bg" to (if (quality == "fine") "Recorte fino" else "Remover fundo"), "upscale" to "Ampliar 4×", "ocr" to "Ler texto")[op] ?: "Imagem"
+        val job = startJob(title)
         worker.execute {
             val outcome = runCatching {
                 val bytes = load()
                 if (bytes.size > 18 * 1024 * 1024) error("A imagem passa de 18 MB.")
-                val started = api.call("/api/local-tools/image", obj("op" to op, "quality" to quality, "name" to name, "data" to android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)))
-                val id = started.str("id")
-                var job = started
+                var state = api.call("/api/local-tools/image", obj("op" to op, "quality" to quality, "name" to name, "data" to android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)))
+                val id = state.str("id")
                 val deadline = System.currentTimeMillis() + 11 * 60_000
-                while (job.str("status") in setOf("queued", "running") && !cancelled && System.currentTimeMillis() < deadline) {
-                    Thread.sleep(700)
-                    job = api.call("/api/local-tools/image/${enc(id)}")
-                    val p = (job.optDouble("progress", 0.0) * 100).toInt()
-                    val status = job.str("status")
-                    runOnUiThread {
-                        if (status == "queued") label.text = "Na fila…"
-                        else { label.text = if (p in 1..99) "$title… $p%" else "$title…"; if (p > 0) { bar.isIndeterminate = false; bar.progress = p } }
-                    }
+                while (state.str("status") in setOf("queued", "running") && System.currentTimeMillis() < deadline) {
+                    Thread.sleep(900)
+                    state = api.call("/api/local-tools/image/${enc(id)}")
+                    val p = (state.optDouble("progress", 0.0) * 100).toInt()
+                    jobUpdate(job, if (p in 1..99) p else -1, if (state.str("status") == "queued") "Na fila" else "Processando na VPS")
                 }
-                job
+                state
             }
-            runOnUiThread {
-                if (isFinishing || isDestroyed) return@runOnUiThread
-                runCatching { waiting.dismiss() }
-                if (cancelled) return@runOnUiThread
-                outcome.onFailure { ui.toast(it.message ?: "Falha no kit de imagem.") }
-                outcome.onSuccess { job ->
-                    when (job.str("status")) {
-                        "completed" -> {
-                            haptic()
-                            val r = job.optJSONObject("result") ?: JSONObject()
-                            if (op == "ocr") ocrSheet(r.str("text"))
-                            else showApiImage(r.str("apiPath"), "${if (op == "upscale") "Ampliada 4×" else "Sem fundo"} · ${r.optInt("width")}×${r.optInt("height")} px", result = true)
-                        }
-                        "failed" -> AlertDialog.Builder(this).setTitle("Não deu certo").setMessage(job.str("error")).setPositiveButton("OK", null).show()
-                        else -> ui.toast("Ainda processando. Tente abrir de novo em instantes.")
-                    }
+            outcome.onFailure { jobFinish(job, false, it.message ?: "falha de conexão") }.onSuccess { state ->
+                val r = state.optJSONObject("result") ?: JSONObject()
+                when (state.str("status")) {
+                    "completed" -> if (op == "ocr") { val text = r.str("text"); jobFinish(job, true, if (text.isBlank()) "nenhum texto encontrado" else "${text.length} caracteres") { ocrSheet(text) } }
+                        else jobFinish(job, true, "${r.optInt("width")}×${r.optInt("height")} px") { showApiImage(r.str("apiPath"), "${if (op == "upscale") "Ampliada 4×" else "Sem fundo"} · ${r.optInt("width")}×${r.optInt("height")} px", result = true) }
+                    "failed" -> jobFinish(job, false, state.str("error").ifBlank { "não deu certo" })
+                    else -> jobFinish(job, false, "ainda processando; tente de novo em instantes")
                 }
             }
         }
@@ -3028,34 +3091,25 @@ class MainActivity : Activity() {
     }
 
     private fun runGenerate(prompt: String, size: Int) {
-        val box = ui.column().apply { setPadding(dp(24), dp(18), dp(24), dp(8)) }
-        val label = ui.text("Preparando o pedido…", 15f, C.TX, bold = true)
-        val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { isIndeterminate = true; max = 100 }
-        box.addView(label); box.addView(ui.text(prompt, 12f, C.TX2).apply { maxLines = 3 }, ui.lp(top = 6)); box.addView(bar, ui.lp(MATCH, WRAP, top = 14))
-        var cancelled = false
-        val waiting = AlertDialog.Builder(this).setView(box).setNegativeButton("Fechar") { _, _ -> cancelled = true }.setCancelable(false).show()
+        val job = startJob("Gerar imagem")
+        jobUpdate(job, -1, prompt.take(80))
         worker.execute {
             val outcome = runCatching {
-                var job = api.call("/api/local-tools/generate", obj("prompt" to prompt, "size" to size))
-                val id = job.str("id")
+                var state = api.call("/api/local-tools/generate", obj("prompt" to prompt, "size" to size))
+                val id = state.str("id")
                 val deadline = System.currentTimeMillis() + 8 * 60_000
-                while (job.str("status") in setOf("queued", "running") && !cancelled && System.currentTimeMillis() < deadline) {
-                    Thread.sleep(800)
-                    job = api.call("/api/local-tools/image/${enc(id)}")
-                    val p = (job.optDouble("progress", 0.0) * 100).toInt()
-                    val st = job.str("status")
-                    runOnUiThread { label.text = if (st == "queued") "Na fila…" else if (p < 20) "Preparando o pedido…" else "Desenhando… $p%"; if (p >= 20) { bar.isIndeterminate = false; bar.progress = p } }
+                while (state.str("status") in setOf("queued", "running") && System.currentTimeMillis() < deadline) {
+                    Thread.sleep(1000)
+                    state = api.call("/api/local-tools/image/${enc(id)}")
+                    val p = (state.optDouble("progress", 0.0) * 100).toInt()
+                    jobUpdate(job, if (p in 20..99) p else -1, when { state.str("status") == "queued" -> "Na fila"; p < 20 -> "Preparando o pedido"; else -> "Desenhando" })
                 }
-                job
+                state
             }
-            runOnUiThread {
-                if (isFinishing || isDestroyed) return@runOnUiThread
-                runCatching { waiting.dismiss() }
-                if (cancelled) return@runOnUiThread
-                outcome.onFailure { ui.toast(it.message ?: "Falha ao gerar.") }.onSuccess { job ->
-                    if (job.str("status") == "completed") { haptic(); val r = job.optJSONObject("result") ?: JSONObject(); showApiImage(r.str("apiPath"), "Gerada no servidor · ${r.optInt("width")} px", result = true) }
-                    else AlertDialog.Builder(this).setTitle("Não deu certo").setMessage(job.str("error").ifBlank { "Ainda processando; tente de novo em instantes." }).setPositiveButton("OK", null).show()
-                }
+            outcome.onFailure { jobFinish(job, false, it.message ?: "falha de conexão") }.onSuccess { state ->
+                val r = state.optJSONObject("result") ?: JSONObject()
+                if (state.str("status") == "completed") jobFinish(job, true, "imagem pronta") { showApiImage(r.str("apiPath"), "Gerada no servidor · ${r.optInt("width")} px", result = true) }
+                else jobFinish(job, false, state.str("error").ifBlank { "ainda processando; tente de novo em instantes" })
             }
         }
     }
@@ -3165,7 +3219,7 @@ class MainActivity : Activity() {
                         val go = {
                             request({ api.call("/api/skills/${enc(id)}/approve", obj("targets" to obj("claude" to chosen["claude"], "codex" to chosen["codex"], "others" to chosen["others"]))) }, scoped = false) { haptic(); ui.toast("Skill ativada."); dialog.dismiss(); after() }
                         }
-                        if (risk == "high") AlertDialog.Builder(this).setTitle("Risco alto").setMessage("Esta skill tem alertas de risco alto. Tem certeza de que revisou os arquivos e quer ativá-la?").setPositiveButton("Ativar mesmo assim") { _, _ -> go() }.setNegativeButton("Cancelar", null).show() else go()
+                        if (risk == "high") HDialog(this).setTitle("Risco alto").setMessage("Esta skill tem alertas de risco alto. Tem certeza de que revisou os arquivos e quer ativá-la?").setPositiveButton("Ativar mesmo assim") { _, _ -> go() }.setNegativeButton("Cancelar", null).show() else go()
                     }, ui.lp(MATCH, dp(48), top = 14))
                     if (s.str("status") == "approved") col.addView(ui.action("Desativar") {
                         request({ api.call("/api/skills/${enc(id)}/status", obj("status" to "disabled")) }, scoped = false) { dialog.dismiss(); after() }
@@ -3173,14 +3227,14 @@ class MainActivity : Activity() {
                     if (s.optJSONObject("source")?.str("type") == "github") col.addView(ui.action("Procurar atualização") {
                         request({ api.call("/api/skills/${enc(id)}/check-update", JSONObject()) }, scoped = false) { r ->
                             if (r.optBoolean("upToDate")) ui.toast("Já está na versão mais recente.")
-                            else AlertDialog.Builder(this).setTitle("Atualização disponível · ${riskLabel(r.optJSONObject("risk")?.str("level").orEmpty())}")
+                            else HDialog(this).setTitle("Atualização disponível · ${riskLabel(r.optJSONObject("risk")?.str("level").orEmpty())}")
                                 .setMessage(r.str("diff").take(3000).ifBlank { "(sem diferenças de conteúdo)" })
                                 .setPositiveButton("Aplicar e revisar") { _, _ -> request({ api.call("/api/skills/${enc(id)}/apply-update", JSONObject()) }, scoped = false) { draw() } }
                                 .setNegativeButton("Agora não", null).show()
                         }
                     }, ui.lp(MATCH, dp(44), top = 8))
                     col.addView(ui.action("Recusar e remover") {
-                        AlertDialog.Builder(this).setTitle("Remover a skill?").setMessage("Ela sai da biblioteca e de todos os agentes.")
+                        HDialog(this).setTitle("Remover a skill?").setMessage("Ela sai da biblioteca e de todos os agentes.")
                             .setPositiveButton("Remover") { _, _ -> request({ api.call("/api/skills/${enc(id)}", method = "DELETE") }, scoped = false) { dialog.dismiss(); after() } }
                             .setNegativeButton("Cancelar", null).show()
                     }, ui.lp(MATCH, dp(44), top = 8))
@@ -3251,7 +3305,7 @@ class MainActivity : Activity() {
             clock.post(tick)
             stopBtn.setOnClickListener { haptic(); stopBtn.isEnabled = false; streamer.stop() } // the tick loop sees it stop and continues
             cancelBtn.setOnClickListener {
-                AlertDialog.Builder(this).setTitle("Cancelar a gravação?").setMessage("O áudio e a transcrição desta reunião serão descartados.")
+                HDialog(this).setTitle("Cancelar a gravação?").setMessage("O áudio e a transcrição desta reunião serão descartados.")
                     .setPositiveButton("Descartar") { _, _ ->
                         ended = true; streamer.cancel(); minutesStreamer = null; window.decorView.keepScreenOn = false
                         val id = sessionId; if (id.isNotEmpty()) worker.execute { runCatching { api.call("/api/voice/sessions/${enc(id)}", method = "DELETE") } }
@@ -3264,30 +3318,27 @@ class MainActivity : Activity() {
     private fun finishMinutes(dialog: Dialog, status: TextView, stopBtn: TextView, cancelBtn: TextView, upload: java.util.concurrent.ExecutorService, session: () -> String) {
         minutesStreamer = null
         window.decorView.keepScreenOn = false
-        stopBtn.isEnabled = false; stopBtn.text = "Gerando a ata…"; cancelBtn.visibility = View.GONE
-        status.text = "Enviando o final da gravação…"
+        // The recorder closes right away; the minutes are written in the background (tray + "Abrir").
+        runCatching { dialog.dismiss() }
+        val job = startJob("Ata de reunião")
+        jobUpdate(job, -1, "Enviando o final da gravação")
         upload.execute {
             val result = runCatching {
                 val id = session().ifEmpty { error("A gravação não chegou ao servidor.") }
-                var job = api.call("/api/local-tools/minutes", obj("sessionId" to id))
-                val jobId = job.str("id")
+                var state = api.call("/api/local-tools/minutes", obj("sessionId" to id))
+                val jobId = state.str("id")
                 val deadline = System.currentTimeMillis() + 90 * 60_000
-                while (job.str("status") !in setOf("completed", "failed") && System.currentTimeMillis() < deadline) {
-                    val text = when (job.str("status")) { "transcribing" -> job.str("progress").ifBlank { "Terminando a transcrição…" }; else -> job.str("progress").ifBlank { "Escrevendo a ata…" } }
-                    runOnUiThread { status.text = "$text\nPode fechar o app: a ata fica salva em Ferramentas locais › Atas." }
+                while (state.str("status") !in setOf("completed", "failed") && System.currentTimeMillis() < deadline) {
+                    jobUpdate(job, -1, state.str("progress").ifBlank { if (state.str("status") == "transcribing") "Terminando a transcrição" else "Escrevendo a ata" })
                     Thread.sleep(2000)
-                    job = api.call("/api/local-tools/minutes/jobs/${enc(jobId)}")
+                    state = api.call("/api/local-tools/minutes/jobs/${enc(jobId)}")
                 }
-                if (job.str("status") != "completed") error(job.str("error").ifBlank { "A ata não ficou pronta a tempo." })
-                api.call("/api/local-tools/minutes/${enc(job.str("minutesId"))}")
+                if (state.str("status") != "completed") error(state.str("error").ifBlank { "A ata não ficou pronta a tempo." })
+                api.call("/api/local-tools/minutes/${enc(state.str("minutesId"))}")
             }
             upload.shutdown()
-            runOnUiThread {
-                if (isFinishing || isDestroyed) return@runOnUiThread
-                runCatching { dialog.dismiss() }
-                result.onSuccess { haptic(); minutesViewer(it) }
-                    .onFailure { AlertDialog.Builder(this).setTitle("Não consegui gerar a ata").setMessage(it.message).setPositiveButton("OK", null).show() }
-            }
+            result.onSuccess { data -> jobFinish(job, true, data.str("title").ifBlank { "pronta" }) { minutesViewer(data) } }
+                .onFailure { jobFinish(job, false, it.message ?: "não consegui gerar a ata") }
         }
     }
 
@@ -3491,7 +3542,7 @@ class MainActivity : Activity() {
     }
 
     private fun logout() {
-        AlertDialog.Builder(this).setTitle("Sair da conta?").setPositiveButton("Sair") { _, _ ->
+        HDialog(this).setTitle("Sair da conta?").setPositiveButton("Sair") { _, _ ->
             request({ runCatching { api.call("/api/auth/logout", JSONObject()) }; api.clear() }) { threadId = ""; saveThread(); login() }
         }.setNegativeButton("Cancelar", null).show()
     }
@@ -3847,7 +3898,8 @@ class MainActivity : Activity() {
             box.addView(line, ui.lp(top = if (index > 0) 8 else 0))
             box.addView(ui.progress(percent, color), ui.lp(MATCH, dp(5), top = 4))
             val reset = resetLabel(w.optLong("resetsAt"))
-            if (reset.isNotEmpty()) box.addView(ui.text(reset, 10.5f, C.TX3), ui.lp(top = 3))
+            val note = if (w.optBoolean("renewed")) "renovou · aguardando nova leitura${if (reset.isNotEmpty()) " · próxima $reset".replace("renova ", "") else ""}" else reset
+            if (note.isNotEmpty()) box.addView(ui.text(note, 10.5f, C.TX3), ui.lp(top = 3))
         }
         return box
     }
@@ -3895,14 +3947,14 @@ class MainActivity : Activity() {
 
     private fun appMenu() {
         val bioLabel = if (api.biometricEnabled()) "Desativar biometria" else "Ativar biometria"
-        AlertDialog.Builder(this).setTitle("Codex Harness ${versionName()}").setItems(arrayOf("Verificar atualizações", bioLabel, "Abrir Web Harness", "Sair da conta")) { _, i ->
+        HDialog(this).setTitle("Codex Harness ${versionName()}").setItems(arrayOf("Verificar atualizações", bioLabel, "Abrir Web Harness", "Sair da conta")) { _, i ->
             when (i) {
                 0 -> checkUpdate(manual = true)
                 1 -> if (api.biometricEnabled()) {
-                    AlertDialog.Builder(this).setTitle("Desativar biometria?").setMessage("O app voltará a abrir com a sessão salva sem pedir biometria.")
+                    HDialog(this).setTitle("Desativar biometria?").setMessage("O app voltará a abrir com a sessão salva sem pedir biometria.")
                         .setPositiveButton("Desativar") { _, _ -> runCatching { api.disableBiometric() }.onSuccess { ui.toast("Biometria desativada.") }.onFailure { ui.toast("Não consegui alterar: ${it.message}") } }
                         .setNegativeButton("Cancelar", null).show()
-                } else AlertDialog.Builder(this).setTitle("Ativar biometria?")
+                } else HDialog(this).setTitle("Ativar biometria?")
                     .setMessage("A biometria protege a sessão salva neste aparelho. Será solicitada quando o processo do app for reiniciado. Após reiniciar o celular, notificações ficam pausadas até desbloquear o app.")
                     .setPositiveButton("Ativar") { _, _ -> enableBiometric() }.setNegativeButton("Cancelar", null).show()
                 2 -> openLink("$BASE/")
@@ -4143,7 +4195,7 @@ class MainActivity : Activity() {
                         api.call("/api/accounts/${enc(accountId)}/$kind", obj("flowId" to flowId)).optJSONObject("session")
                     }) { session -> if (session != null) { sessionId = session.str("id"); renderSession(session) } }
                 }
-                if (kind == "login" && data.optBoolean("loggedIn")) AlertDialog.Builder(this).setTitle("Reconectar?").setMessage("Isso apaga o login atual de $label e inicia um novo.").setPositiveButton("Reconectar") { _, _ -> go() }.setNegativeButton("Cancelar", null).show()
+                if (kind == "login" && data.optBoolean("loggedIn")) HDialog(this).setTitle("Reconectar?").setMessage("Isso apaga o login atual de $label e inicia um novo.").setPositiveButton("Reconectar") { _, _ -> go() }.setNegativeButton("Cancelar", null).show()
                 else go()
             }
             if (!installed && setup.str("install").isNotBlank()) list.addView(ui.action("Instalar a CLI na VPS") { begin("install") }, ui.lp(MATCH, dp(46), top = 14))
@@ -4171,7 +4223,7 @@ class MainActivity : Activity() {
     // ───────────────────────── Updates ─────────────────────────
 
     private var lastUpdateCheck = 0L
-    private var updateDialog: AlertDialog? = null
+    private var updateDialog: Dialog? = null
     /** Automatic check on every return to the app (and while it stays open), at most every 5 minutes. */
     private fun maybeCheckUpdate() {
         val now = System.currentTimeMillis()
@@ -4196,7 +4248,7 @@ class MainActivity : Activity() {
                     val snoozed = prefs.getLong("updateSnoozeCode", 0L) == latest && System.currentTimeMillis() < prefs.getLong("updateSnoozeUntil", 0L)
                     if (!manual && snoozed) return@onSuccess
                     if (updateDialog?.isShowing == true) return@onSuccess
-                    updateDialog = AlertDialog.Builder(this).setTitle("Atualização disponível")
+                    updateDialog = HDialog(this).setTitle("Atualização disponível")
                         .setMessage("Codex Harness ${release.str("versionName")}\n\n${release.str("notes")}")
                         .setPositiveButton("Atualizar agora") { _, _ -> installUpdate(release) }
                         .setNeutralButton("Página") { _, _ -> openLink("$BASE/android.html") }

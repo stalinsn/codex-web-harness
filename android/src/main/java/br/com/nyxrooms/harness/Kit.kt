@@ -42,7 +42,9 @@ const val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
 
 open class Kit(val a: Activity) {
     fun dp(n: Int) = (n * a.resources.displayMetrics.density).toInt()
-    fun toast(text: String) = Toast.makeText(a, text, Toast.LENGTH_LONG).show()
+    /** App snackbar (design system: no Android toasts or stock dialogs). */
+    fun toast(text: String) = Snack.show(a, text)
+    fun snack(text: String, action: String, onAction: () -> Unit) = Snack.show(a, text, action, onAction)
 
     fun shape(fill: Int, radius: Int = 16, stroke: Int = 0, strokeColor: Int = C.LINE) = GradientDrawable().apply {
         setColor(fill); cornerRadius = dp(radius).toFloat()
@@ -159,6 +161,7 @@ open class Kit(val a: Activity) {
     fun sheet(title: String, build: (body: LinearLayout, dialog: Dialog) -> Unit): Dialog {
         val dialog = Dialog(a, android.R.style.Theme_Translucent_NoTitleBar)
         val root = FrameLayout(a)
+        Overlay.track(root)
         val scrim = View(a).apply { setBackgroundColor(0x9e04050a.toInt()); contentDescription = "Fechar painel" }
         root.addView(scrim, FrameLayout.LayoutParams(MATCH, MATCH))
         lateinit var sheet: DragSheet

@@ -63,7 +63,15 @@ export class AccountService {
         checkedAt: state.checkedAt,
         percent: usage?.percent ?? null,
         usageWindow: usage?.window || '',
-        usageWindows: Object.entries(state.usageWindows || {}).flatMap(([window, reading]) => reading.resetsAt && reading.resetsAt * 1000 <= now ? [] : [{ window, ...reading }]),
+        // A window that already reset is shown as 0% ("renovou") with its next estimated reset,
+        // instead of disappearing until the next reading.
+        usageWindows: Object.entries(state.usageWindows || {}).map(([window, reading]) => {
+          if (!reading.resetsAt || reading.resetsAt * 1000 > now) return { window, ...reading };
+          const period = { five_hour: 5 * 3600, one_day: 86400, seven_day: 7 * 86400, seven_day_opus: 7 * 86400, seven_day_sonnet: 7 * 86400, thirty_day: 30 * 86400 }[window.replace(/^.*:/u, '')] || 0;
+          let next = reading.resetsAt;
+          if (period) while (next * 1000 <= now) next += period;
+          return { window, percent: 0, resetsAt: period ? next : 0, renewed: true, estimated: Boolean(period) };
+        }),
         percentAt: state.percentAt,
         resetsAt: state.resetsAt,
         reportedUsage: state.reportedUsage,
@@ -91,8 +99,17 @@ export class AccountService {
     return `${prefix}${extra}${bin}`;
   }
 
+  /**
+   * Usage used by the rotation: the FULLEST window that has not reset yet (5 h, week, …).
+   * A reading only grows until its window resets, so it stays a valid lower bound until then —
+   * no freshness timeout (Claude only reports usage while it works).
+   */
   currentUsage(account, now = Date.now()) {
     const state = this.registry.stateOf(account.id);
+    const live = Object.entries(state.usageWindows || {})
+      .filter(([, r]) => typeof r?.percent === 'number' && (!r.resetsAt || r.resetsAt * 1000 > now))
+      .map(([window, r]) => ({ percent: r.percent, window, resetsAt: r.resetsAt || 0 }));
+    if (live.length) return live.reduce((a, b) => (b.percent > a.percent ? b : a));
     if (account.provider === 'claude-code' && (!state.usageWindow || now - state.percentAt >= USAGE_FRESH_MS)) return null;
     if (state.resetsAt && state.resetsAt * 1000 <= now) return null;
     return { percent: state.percent, window: state.usageWindow };

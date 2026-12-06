@@ -28,6 +28,20 @@ function dialog(title, { wide = false } = {}) {
   return { el, body: el.querySelector('.lt-dialog-body') };
 }
 
+/** The app's own confirmation (design system: no browser alert/confirm). Resolves true/false. */
+function ask(message, okLabel = 'Confirmar') {
+  return new Promise((resolve) => {
+    const { el, body } = dialog('Confirmar');
+    let answered = false;
+    const done = (value) => { if (answered) return; answered = true; resolve(value); el.close(); };
+    body.innerHTML = `<p>${esc(message)}</p>`;
+    const row = document.createElement('div'); row.className = 'lt-row'; row.style.justifyContent = 'flex-end';
+    row.append(button('Cancelar', () => done(false)), button(okLabel, () => done(true), { primary: true }));
+    body.append(row);
+    el.addEventListener('close', () => { if (!answered) { answered = true; resolve(false); } });
+  });
+}
+
 function button(label, onClick, { primary = false, small = false } = {}) {
   const b = document.createElement('button');
   b.type = 'button'; b.className = `lt-btn${primary ? ' primary' : ''}${small ? ' small' : ''}`; b.textContent = label;
@@ -385,7 +399,7 @@ async function minutesRecorder() {
   const recorder = new StreamRecorder({ onChunk: (seq, blob, final) => session.send(seq, blob, final), maxSeconds: 2 * 3600 });
   try { await recorder.start(); } catch (error) { el.close(); toast(`Microfone indisponível: ${error.message}`, 'error'); return; }
   const stop = button('■ Encerrar e gerar ata', () => finish(), { primary: true });
-  const cancel = button('Cancelar gravação', () => { if (confirm('Descartar a gravação desta reunião?')) { recorder.cancel(); session.close(); clearInterval(tick); el.close(); } });
+  const cancel = button('Cancelar gravação', async () => { if (await ask('Descartar a gravação desta reunião?', 'Descartar')) { recorder.cancel(); session.close(); clearInterval(tick); el.close(); } });
   const row = document.createElement('div'); row.className = 'lt-row'; row.append(stop, cancel); body.append(row);
   const tick = setInterval(() => {
     const s = Math.floor(recorder.elapsed / 1000);
@@ -606,7 +620,7 @@ export async function skillsManager() {
         try { const r = await api(`/api/skills/${s.id}/check-update`, { method: 'POST', body: '{}' }); if (r.upToDate) toast('Já está na versão mais recente.'); else reviewUpdate(s, render); } catch (e) { toast(e.message, 'error'); }
       }, { small: true }));
       if (s.update) row.append(button('⬆ Atualização disponível', () => reviewUpdate(s, render), { small: true }));
-      row.append(button('Remover', () => { if (confirm(`Remover a skill "${s.name}" da biblioteca e de todos os agentes?`)) api(`/api/skills/${s.id}`, { method: 'DELETE' }).then(render); }, { small: true }));
+      row.append(button('Remover', async () => { if (await ask(`Remover a skill "${s.name}" da biblioteca e de todos os agentes?`, 'Remover')) api(`/api/skills/${s.id}`, { method: 'DELETE' }).then(render); }, { small: true }));
       card.append(row); box.append(card);
     }
   }
@@ -651,7 +665,7 @@ async function review(id, after) {
     for (const [k, l] of TARGETS) { const label = document.createElement('label'); label.className = 'lt-toggle'; label.innerHTML = `<input type="checkbox" ${chosen[k] ? 'checked' : ''}><span>${l}</span>`; label.querySelector('input').addEventListener('change', (e) => { chosen[k] = e.target.checked; }); targets.append(label); }
     const actions = body.querySelector('.lt-actions');
     const approve = button(s.status === 'approved' ? 'Salvar agentes' : '✓ Aprovar e ativar', async () => {
-      if (s.risk.level === 'high' && !confirm('Esta skill tem alertas de RISCO ALTO. Tem certeza de que revisou os arquivos e quer ativá-la?')) return;
+      if (s.risk.level === 'high' && !(await ask('Esta skill tem alertas de RISCO ALTO. Tem certeza de que revisou os arquivos e quer ativá-la?', 'Ativar mesmo assim'))) return;
       await api(`/api/skills/${id}/approve`, { method: 'POST', body: JSON.stringify({ targets: chosen }) }); toast('Skill ativada.'); el.close(); after?.();
     }, { primary: true });
     actions.append(approve, button('Recusar e remover', async () => { await api(`/api/skills/${id}`, { method: 'DELETE' }); el.close(); after?.(); }));

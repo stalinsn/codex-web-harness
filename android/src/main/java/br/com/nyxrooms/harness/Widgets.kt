@@ -195,3 +195,108 @@ class ShimmerBorder(private val radiusPx: Float, private val strokePx: Float) : 
     override fun setColorFilter(filter: android.graphics.ColorFilter?) { paint.colorFilter = filter }
     @Deprecated("Deprecated in Java") override fun getOpacity() = android.graphics.PixelFormat.TRANSLUCENT
 }
+
+/**
+ * Design system rule: the app never shows Android's stock dialogs. HDialog is the app's own
+ * dialog (dark card over a scrim, app typography and buttons) with the same builder API that
+ * AlertDialog.Builder had, so every confirmation, alert and choice list looks like the app.
+ */
+class HDialog(private val a: android.app.Activity) {
+    private val kit = Kit(a)
+    private var title: CharSequence = ""
+    private var message: CharSequence = ""
+    private var custom: View? = null
+    private var cancelable = true
+    private var items: Array<out CharSequence>? = null
+    private var itemsListener: android.content.DialogInterface.OnClickListener? = null
+    private val buttons = mutableListOf<Triple<Int, CharSequence, android.content.DialogInterface.OnClickListener?>>()
+
+    fun setTitle(value: CharSequence?) = apply { title = value ?: "" }
+    fun setMessage(value: CharSequence?) = apply { message = value ?: "" }
+    fun setView(view: View) = apply { custom = view }
+    fun setCancelable(value: Boolean) = apply { cancelable = value }
+    fun setItems(list: Array<out CharSequence>, listener: android.content.DialogInterface.OnClickListener) = apply { items = list; itemsListener = listener }
+    fun setPositiveButton(text: CharSequence, listener: android.content.DialogInterface.OnClickListener?) = apply { buttons += Triple(android.content.DialogInterface.BUTTON_POSITIVE, text, listener) }
+    fun setNegativeButton(text: CharSequence, listener: android.content.DialogInterface.OnClickListener?) = apply { buttons += Triple(android.content.DialogInterface.BUTTON_NEGATIVE, text, listener) }
+    fun setNeutralButton(text: CharSequence, listener: android.content.DialogInterface.OnClickListener?) = apply { buttons += Triple(android.content.DialogInterface.BUTTON_NEUTRAL, text, listener) }
+
+    fun show(): android.app.Dialog = create().also { it.show() }
+
+    fun create(): android.app.Dialog {
+        val dialog = android.app.Dialog(a, android.R.style.Theme_Translucent_NoTitleBar)
+        val root = android.widget.FrameLayout(a)
+        Overlay.track(root)
+        val scrim = View(a).apply { setBackgroundColor(0x9e04050a.toInt()); setOnClickListener { if (cancelable) dialog.dismiss() } }
+        root.addView(scrim, android.widget.FrameLayout.LayoutParams(MATCH, MATCH))
+        val card = kit.column().apply {
+            background = kit.shape(0xff14171d.toInt(), 22, 1, C.LINE2); setPadding(kit.dp(20), kit.dp(18), kit.dp(20), kit.dp(14)); elevation = kit.dp(12).toFloat()
+            isClickable = true
+        }
+        if (title.isNotEmpty()) card.addView(kit.text(title, 17f, bold = true), kit.lp(bottom = 8))
+        val content = kit.column()
+        if (message.isNotEmpty()) content.addView(kit.text(message, 14f, C.TX2).apply { setLineSpacing(0f, 1.15f); setTextIsSelectable(true) })
+        custom?.let { (it.parent as? android.view.ViewGroup)?.removeView(it); content.addView(it, kit.lp(top = if (message.isNotEmpty()) 10 else 0)) }
+        items?.forEachIndexed { index, label ->
+            content.addView(kit.text(label, 15f, C.TX).apply {
+                setPadding(kit.dp(4), kit.dp(12), kit.dp(4), kit.dp(12)); background = kit.shape(android.graphics.Color.TRANSPARENT, 10)
+                setOnClickListener { dialog.dismiss(); itemsListener?.onClick(dialog, index) }
+            })
+        }
+        val maxHeight = (a.resources.displayMetrics.heightPixels * 0.6).toInt()
+        val scroll = object : ScrollView(a) {
+            override fun onMeasure(w: Int, h: Int) = super.onMeasure(w, View.MeasureSpec.makeMeasureSpec(maxHeight, View.MeasureSpec.AT_MOST))
+        }.apply { addView(content); isVerticalScrollBarEnabled = false }
+        card.addView(scroll, kit.lp())
+        if (buttons.isNotEmpty()) {
+            val row = kit.row().apply { gravity = android.view.Gravity.END or android.view.Gravity.CENTER_VERTICAL }
+            val ordered = buttons.sortedBy { when (it.first) { android.content.DialogInterface.BUTTON_NEUTRAL -> 0; android.content.DialogInterface.BUTTON_NEGATIVE -> 1; else -> 2 } }
+            ordered.forEach { (which, label, listener) ->
+                if (which == android.content.DialogInterface.BUTTON_NEUTRAL) { row.addView(kit.action(label.toString()) { dialog.dismiss(); listener?.onClick(dialog, which) }, kit.lp(WRAP, kit.dp(42), end = 8)); row.addView(kit.space(), kit.lp(0, 1, 1f)) }
+                else row.addView(kit.action(label.toString(), primary = which == android.content.DialogInterface.BUTTON_POSITIVE) { dialog.dismiss(); listener?.onClick(dialog, which) }, kit.lp(WRAP, kit.dp(42), start = 8))
+            }
+            card.addView(row, kit.lp(top = 14))
+        }
+        root.addView(card, android.widget.FrameLayout.LayoutParams(MATCH, WRAP, android.view.Gravity.CENTER).apply { setMargins(kit.dp(22), 0, kit.dp(22), 0) })
+        card.alpha = 0f; card.scaleX = 0.96f; card.scaleY = 0.96f
+        card.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(150).start()
+        dialog.setContentView(root)
+        dialog.setCancelable(cancelable)
+        dialog.window?.apply { setBackgroundDrawable(android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT)); setLayout(MATCH, MATCH); statusBarColor = android.graphics.Color.TRANSPARENT }
+        return dialog
+    }
+}
+
+/** Topmost on-screen layer (activity content, or the latest open sheet/dialog/viewer). */
+object Overlay {
+    private val roots = ArrayList<android.widget.FrameLayout>()
+    /** Call on a dialog/sheet root: it becomes the overlay host while attached. */
+    fun track(root: android.widget.FrameLayout) {
+        root.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) { roots.remove(root); roots.add(root) }
+            override fun onViewDetachedFromWindow(v: View) { roots.remove(root) }
+        })
+    }
+    fun top(a: android.app.Activity): android.widget.FrameLayout =
+        roots.lastOrNull { it.isAttachedToWindow } ?: a.findViewById(android.R.id.content)
+}
+
+/** The app's own snackbar (replaces Android toasts): optional action, auto-hides. */
+object Snack {
+    private var current: View? = null
+    fun show(a: android.app.Activity, text: CharSequence, action: String? = null, onAction: (() -> Unit)? = null) {
+        val kit = Kit(a)
+        current?.let { (it.parent as? android.view.ViewGroup)?.removeView(it) }
+        val bar = kit.row().apply {
+            background = kit.shape(0xff20242d.toInt(), 16, 1, C.LINE2); setPadding(kit.dp(16), kit.dp(12), kit.dp(10), kit.dp(12)); elevation = kit.dp(10).toFloat()
+        }
+        bar.addView(kit.text(text, 13.5f, C.TX).apply { maxLines = 4 }, kit.lp(0, WRAP, 1f))
+        if (action != null) bar.addView(kit.text(action, 13.5f, C.LAV, bold = true).apply {
+            setPadding(kit.dp(12), kit.dp(6), kit.dp(6), kit.dp(6)); setOnClickListener { (bar.parent as? android.view.ViewGroup)?.removeView(bar); onAction?.invoke() }
+        })
+        val host = Overlay.top(a)
+        host.addView(bar, android.widget.FrameLayout.LayoutParams(MATCH, WRAP, android.view.Gravity.BOTTOM).apply { setMargins(kit.dp(12), 0, kit.dp(12), kit.dp(92)) })
+        current = bar
+        bar.alpha = 0f; bar.translationY = kit.dp(16).toFloat(); bar.animate().alpha(1f).translationY(0f).setDuration(160).start()
+        bar.postDelayed({ bar.animate().alpha(0f).setDuration(200).withEndAction { (bar.parent as? android.view.ViewGroup)?.removeView(bar); if (current === bar) current = null }.start() }, if (action != null) 6000 else 3500)
+    }
+}
