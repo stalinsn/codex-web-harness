@@ -3302,20 +3302,60 @@ class MainActivity : Activity() {
         }
     }
 
+    /** Detailed summary of a whole conversation: shown instantly when saved, updated in the background. */
     private fun summarySheet(id: String, title: String) {
-        ui.sheet("Resumo") { body, dialog ->
-            body.addView(ui.text(title, 14f, C.TX, bold = true), ui.lp(bottom = 8))
-            val text = ui.text("Consultando…", 13.5f, C.TX2)
-            body.addView(text)
-            fun show(s: JSONObject?) {
-                if (s == null) { text.text = "Ainda sem resumo."; return }
-                text.text = s.str("summary") + (s.optJSONArray("tags").strings().takeIf { it.isNotEmpty() }?.joinToString("  ", "\n\n") { "#$it" } ?: "")
+        ui.sheet("Resumo da conversa") { body, dialog ->
+            body.addView(ui.text(title, 14f, C.TX, bold = true), ui.lp(bottom = 4))
+            val meta = ui.text("Consultando…", 12f, C.TX3)
+            body.addView(meta, ui.lp(bottom = 8))
+            val progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { isIndeterminate = true; visibility = View.GONE }
+            body.addView(progress, ui.lp(MATCH, WRAP, bottom = 6))
+            val content = ui.column()
+            body.addView(content)
+            val action = ui.action("Gerar resumo completo", primary = true) {}
+            body.addView(action, ui.lp(MATCH, dp(46), top = 12))
+            val copy = ui.action("Copiar resumo") {}.apply { visibility = View.GONE }
+            body.addView(copy, ui.lp(MATCH, dp(42), top = 8))
+            var markdown = ""
+            copy.setOnClickListener { copyText(markdown) }
+            var loadRef: () -> Unit = {}
+            fun poll(jobId: String) {
+                progress.visibility = View.VISIBLE; action.isEnabled = false; action.text = "Gerando…"
+                request({ api.call("/api/local-tools/summaries/jobs/${enc(jobId)}") }, onError = { progress.visibility = View.GONE; action.isEnabled = true; meta.text = it }, scoped = false) { job ->
+                    if (!dialog.isShowing) return@request
+                    when (job.str("status")) {
+                        "running" -> { meta.text = job.str("progress").ifBlank { "Gerando…" } + "\nPode fechar: o resumo continua sendo feito e fica salvo."; clock.postDelayed({ if (dialog.isShowing) poll(jobId) }, 2000) }
+                        "completed" -> { haptic(); loadRef() }
+                        else -> { progress.visibility = View.GONE; action.isEnabled = true; action.text = "Tentar de novo"; meta.text = job.str("error").ifBlank { "Não deu certo." } }
+                    }
+                }
             }
-            request({ api.call("/api/local-tools/summaries/${enc(id)}").optJSONObject("summary") }, onError = { text.text = it }, scoped = false) { show(it) }
-            body.addView(ui.action("Gerar resumo agora (local)") {
-                text.text = "Gerando com o assistente local… (pode levar alguns segundos)"
-                request({ api.call("/api/local-tools/summaries/${enc(id)}", JSONObject()).optJSONObject("summary") }, onError = { text.text = it }, scoped = false) { if (dialog.isShowing) show(it) }
-            }, ui.lp(MATCH, dp(44), top = 14))
+            var forceNext = false
+            fun start() {
+                request({ api.call("/api/local-tools/summaries/${enc(id)}", obj("force" to forceNext)).optJSONObject("job") }, onError = { meta.text = it }, scoped = false) { job -> job?.str("id")?.let { poll(it) } }
+            }
+            action.setOnClickListener { start() }
+            fun render(data: JSONObject) {
+                val digest = data.optJSONObject("digest") ?: JSONObject()
+                markdown = digest.str("markdown")
+                content.removeAllViews(); progress.visibility = View.GONE; action.isEnabled = true
+                if (markdown.isNotBlank()) {
+                    md.render(markdown, content, 14f)
+                    copy.visibility = View.VISIBLE
+                    val fresh = digest.optInt("newTurns", 0)
+                    meta.text = "Atualizado ${ago(digest.optLong("updatedAt"))} · ${digest.optInt("turnCount")} mensagens lidas" + if (fresh > 0) " · $fresh nova${if (fresh > 1) "s" else ""} desde então" else ""
+                    action.text = if (fresh > 0) "Atualizar (lê só o que é novo)" else "Refazer o resumo"
+                    forceNext = fresh == 0
+                } else {
+                    data.optJSONObject("summary")?.str("summary")?.takeIf { it.isNotBlank() }?.let { content.addView(ui.text(it, 13.5f, C.TX2)) }
+                    meta.text = "O resumo completo lê a conversa inteira com o assistente local (grátis). Em conversas longas pode levar alguns minutos — você pode fechar e voltar depois."
+                    action.text = "Gerar resumo completo"
+                }
+                digest.optJSONObject("job")?.takeIf { it.str("status") == "running" }?.let { poll(it.str("id")) }
+            }
+            fun load() { request({ api.call("/api/local-tools/summaries/${enc(id)}") }, onError = { meta.text = it }, scoped = false) { if (dialog.isShowing) render(it) } }
+            loadRef = { load() }
+            load()
         }
     }
 

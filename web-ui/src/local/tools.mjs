@@ -9,6 +9,7 @@ import { LocalTts } from './tts.mjs';
 import { LocalSearch } from './search.mjs';
 import { LocalImage } from './image.mjs';
 import { LocalMinutes } from './minutes.mjs';
+import { LocalDigest } from './digest.mjs';
 
 const SETTINGS_FILE = join(config.codexHome, 'harness-local.json');
 const SUMMARIES_FILE = join(config.codexHome, 'harness-local-summaries.json');
@@ -38,6 +39,7 @@ export class LocalTools {
     this.llm = new LocalLlm({ settings: this.settings, onActivity: (entry) => this.log(entry) });
     this.tts = new LocalTts({ onActivity: (entry) => this.log(entry) });
     this.minutes = new LocalMinutes({ tools: this });
+    this.digest = new LocalDigest({ tools: this });
     this.image = new LocalImage({ onActivity: (entry) => this.log(entry), emit, translate: (text) => this.llm.complete({
       priority: 'interactive', task: 'preparar prompt de imagem', maxTokens: 120, temperature: 0.4,
       system: 'You write prompts for an image generation model.',

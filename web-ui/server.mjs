@@ -51,8 +51,14 @@ localTools.threadSource = async (threadId, { limit = 12 } = {}) => {
   if (!codex.ready || localThreads.internalCodexThreadIds().includes(threadId)) return null;
   await codex.ensureResumed(threadId);
   const read = await codex.rpc('thread/read', { threadId });
-  const turns = await codex.rpc('thread/turns/list', { threadId, limit, sortDirection: 'desc', itemsView: 'full' });
-  return { name: read.thread?.name || '', turns: [...(turns.data || [])].reverse(), rename: (name) => codex.rpc('thread/name/set', { threadId, name }) };
+  // Pages back through the history until `limit` turns (the summary reads whole conversations).
+  const collected = []; let cursor = null;
+  do {
+    const page = await codex.rpc('thread/turns/list', { threadId, limit: Math.min(50, limit - collected.length), sortDirection: 'desc', itemsView: 'full', ...(cursor ? { cursor } : {}) });
+    collected.push(...(page.data || []));
+    cursor = page.nextCursor || null;
+  } while (cursor && collected.length < limit);
+  return { name: read.thread?.name || '', turns: collected.reverse(), rename: (name) => codex.rpc('thread/name/set', { threadId, name }) };
 };
 localTools.search.threadSource = localTools.threadSource;
 localTools.search.threadLister = async () => {

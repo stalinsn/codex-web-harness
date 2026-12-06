@@ -50,10 +50,17 @@ export class LocalLlm {
     return { state: this.state, model: model.label, modelId: model.id, loadedModel: this.modelId ? LLM_MODELS[this.modelId]?.label : '', ramMb: this.state === 'idle' ? 0 : (LLM_MODELS[this.modelId]?.ramMb || model.ramMb), queued: this.queue.length + (this.busy ? 1 : 0), lastUsedAt: this.lastUsedAt };
   }
 
+  /** Stops the model; resolves once the process is gone (its port is free again). */
   unload() {
     clearTimeout(this.idleTimer);
-    if (this.child) { try { this.child.kill('SIGTERM'); } catch { /* gone */ } }
+    const child = this.child;
     this.child = null; this.ready = null; this.state = 'idle'; this.modelId = '';
+    if (!child || child.exitCode !== null) return Promise.resolve();
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* gone */ } resolve(); }, 8000);
+      child.once('exit', () => { clearTimeout(timer); setTimeout(resolve, 300); });
+      try { child.kill('SIGTERM'); } catch { clearTimeout(timer); resolve(); }
+    });
   }
 
   #touch() {
@@ -63,9 +70,10 @@ export class LocalLlm {
     this.idleTimer.unref();
   }
 
-  async #ensure() {
-    const model = this.wantedModel();
-    if (this.child && this.modelId !== model.id) this.unload();
+  async #ensure(modelId = '') {
+    // A job may ask for a specific model (e.g. the fast one for bulk reading); otherwise the setting wins.
+    const model = (modelId && LLM_MODELS[modelId]) || this.wantedModel();
+    if (this.child && this.modelId !== model.id) await this.unload(); // switch models: wait for the port
     if (this.ready) return this.ready;
     if (!(await this.available())) throw error('O assistente local não está instalado no servidor.');
     this.state = 'loading'; this.modelId = model.id;
@@ -91,10 +99,10 @@ export class LocalLlm {
    * Runs one completion. priority: 'interactive' | 'background'.
    * @returns {Promise<string>}
    */
-  complete({ system = '', prompt, maxTokens = 400, temperature = 0.2, priority = 'background', task = 'texto', json = false, timeoutMs = JOB_TIMEOUT_MS }) {
+  complete({ system = '', prompt, maxTokens = 400, temperature = 0.2, priority = 'background', task = 'texto', json = false, timeoutMs = JOB_TIMEOUT_MS, model = '' }) {
     return new Promise((resolve, reject) => {
       const job = { priority, resolve, reject, run: async () => {
-        await this.#ensure();
+        await this.#ensure(model);
         const started = Date.now();
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), timeoutMs);

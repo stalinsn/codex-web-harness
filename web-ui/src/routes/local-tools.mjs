@@ -47,8 +47,14 @@ export function registerLocalToolRoutes(router, { localTools }) {
     res.writeHead(200, { 'Content-Type': 'audio/ogg', 'Content-Length': audio.length, 'Cache-Control': 'private, max-age=3600', 'X-Content-Type-Options': 'nosniff' });
     res.end(audio);
   });
-  router.get(/^\/api\/local-tools\/summaries\/([a-zA-Z0-9_-]{1,100})$/, ({ res, params: [id] }) => json(res, 200, { summary: localTools.summaryOf(id) }));
-  router.post(/^\/api\/local-tools\/summaries\/([a-zA-Z0-9_-]{1,100})$/, async ({ res, params: [id] }) => json(res, 200, { summary: await localTools.summarize(id, { force: true }) }));
+  // Detailed summary: saved per conversation, generated in the background (incremental).
+  router.get(/^\/api\/local-tools\/summaries\/jobs\/([a-f0-9-]{36})$/, ({ res, params: [id] }) => json(res, 200, localTools.digest.jobView(id)));
+  router.get(/^\/api\/local-tools\/summaries\/([a-zA-Z0-9_-]{1,100})$/, async ({ res, params: [id] }) => json(res, 200, { summary: localTools.summaryOf(id), digest: await localTools.digest.view(id) }));
+  router.post(/^\/api\/local-tools\/summaries\/([a-zA-Z0-9_-]{1,100})$/, async ({ req, res, params: [id] }) => {
+    if (!localTools.enabled('assistant')) return fail(res, 409, 'O assistente local está desligado na central de ferramentas.');
+    const body = await readBody(req, 4096).catch(() => ({}));
+    return json(res, 202, { job: localTools.digest.start(id, { force: body?.force === true }) });
+  });
 }
 
 function tokenMatches(expected, given) {

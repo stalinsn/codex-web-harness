@@ -423,6 +423,46 @@ function showMinutes(data) {
   body.append(row);
 }
 
+// ───────────────────────── Conversation summary (whole conversation, saved, incremental) ─────────────────────────
+function summaryDialog(threadId = state.selectedThreadId) {
+  if (!threadId) { toast('Abra uma conversa primeiro.'); return; }
+  const { el, body } = dialog('Resumo da conversa', { wide: true });
+  body.innerHTML = '<p class="lt-muted lt-meta">Consultando…</p><progress hidden></progress><div class="lt-markdown"></div><div class="lt-row"></div>';
+  const meta = body.querySelector('.lt-meta'); const bar = body.querySelector('progress'); const content = body.querySelector('.lt-markdown'); const row = body.querySelector('.lt-row');
+  let markdownText = '';
+  const action = button('Gerar resumo completo', () => start(), { primary: true });
+  row.append(action, button('Copiar', () => markdownText && navigator.clipboard.writeText(markdownText).then(() => toast('Resumo copiado.'))));
+  async function poll(jobId) {
+    bar.hidden = false; action.disabled = true; action.textContent = 'Gerando…';
+    while (el.open) {
+      const job = await api(`/api/local-tools/summaries/jobs/${jobId}`).catch((e) => ({ status: 'failed', error: e.message }));
+      if (job.status === 'running') { meta.textContent = `${job.progress || 'Gerando…'} — pode fechar: o resumo continua e fica salvo.`; await sleep(2000); continue; }
+      if (job.status === 'completed') return load();
+      bar.hidden = true; action.disabled = false; action.textContent = 'Tentar de novo'; meta.textContent = job.error || 'Não deu certo.'; return;
+    }
+  }
+  let force = false;
+  async function start() { const { job } = await api(`/api/local-tools/summaries/${threadId}`, { method: 'POST', body: JSON.stringify({ force }) }).catch((e) => { meta.textContent = e.message; return {}; }); if (job) poll(job.id); }
+  async function load() {
+    const data = await api(`/api/local-tools/summaries/${threadId}`).catch((e) => ({ error: e.message }));
+    if (!el.open) return;
+    if (data.error) { meta.textContent = data.error; return; }
+    const d = data.digest || {}; markdownText = d.markdown || '';
+    bar.hidden = true; action.disabled = false;
+    if (markdownText) {
+      content.innerHTML = markdown(markdownText);
+      meta.textContent = `Atualizado ${ago(d.updatedAt)} · ${d.turnCount} mensagens lidas${d.newTurns ? ` · ${d.newTurns} nova(s) desde então` : ''}`;
+      action.textContent = d.newTurns ? 'Atualizar (lê só o que é novo)' : 'Refazer o resumo';
+      force = !d.newTurns;
+    } else {
+      content.textContent = data.summary?.summary || '';
+      meta.textContent = 'O resumo completo lê a conversa inteira com o assistente local (grátis). Em conversas longas pode levar alguns minutos — você pode fechar e voltar depois.';
+    }
+    if (d.job?.status === 'running') poll(d.job.id);
+  }
+  load();
+}
+
 // ───────────────────────── Tools center ─────────────────────────
 async function center() {
   const { el, body } = dialog('Ferramentas locais', { wide: true });
@@ -492,7 +532,7 @@ export function initLocalTools() {
   const inspector = $('#inspectorSummary');
   if (inspector && !$('#ltCenterCard')) {
     const card = document.createElement('section'); card.className = 'inspector-card lt-center-card'; card.id = 'ltCenterCard';
-    card.append(button('✦ Ferramentas locais', center, { primary: true }), button('🎙 Ata', minutesRecorder, { small: true }), button('✦ Imagem', generateDialog, { small: true }));
+    card.append(button('✦ Ferramentas locais', center, { primary: true }), button('📄 Resumo', () => summaryDialog(), { small: true }), button('🎙 Ata', minutesRecorder, { small: true }), button('✦ Imagem', generateDialog, { small: true }));
     inspector.after(card);
   }
   // Live dictation button next to the existing recorder.
