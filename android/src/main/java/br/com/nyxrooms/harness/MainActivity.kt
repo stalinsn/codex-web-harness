@@ -1109,7 +1109,10 @@ class MainActivity : Activity() {
             val landed = turns.any { t -> t.optJSONArray("items").objects().any { it.str("id") == liveItemId && it.str("text").isNotBlank() } }
             val last = turns.lastOrNull()
             val finished = last != null && liveTurnId.isNotEmpty() && last.str("id") == liveTurnId && last.str("status") != "inProgress"
-            if (landed || finished) { streamDone += liveItemId; streams.remove(liveItemId); clearLiveBubble() }
+            // Claude's streamed item ids differ from the saved ones: once no turn is running, the
+            // saved answer is on screen and the live bubble must go (it duplicated the final answer).
+            val idle = last == null || last.str("status") != "inProgress"
+            if (landed || finished || idle) { streamDone += liveItemId; streams.remove(liveItemId); clearLiveBubble() }
         }
         liveBubble?.let { wanted += it }
         if (turns.isEmpty() && pendingBubble == null) wanted += ui.text("Sem mensagens ainda.", 14f, C.TX3).apply { layoutParams = ui.lp(top = 30) }
@@ -1276,21 +1279,15 @@ class MainActivity : Activity() {
                 // Drop repeated thoughts (the same reasoning is often recorded twice: partial + final).
                 !(step.str("type") == "reasoning" && i > 0 && reasoningText(steps[i - 1]) == reasoningText(step) && reasoningText(step).isNotBlank())
             }
-            var group = mutableListOf<JSONObject>()
-            var groupIndex = 0
-            fun flush(isLast: Boolean) {
-                if (group.isEmpty()) return
-                card.addView(actionGroup(id, groupIndex++, group.toList(), busy && isLast))
-                group = mutableListOf()
-            }
-            visible.forEachIndexed { index, step ->
+            // All actions of the turn in ONE expandable line at the top; thoughts and updates follow in order.
+            val actions = visible.filter { it.str("type") !in setOf("reasoning", "agentMessage", "userMessage") }
+            if (actions.isNotEmpty()) card.addView(actionGroup(id, 0, actions, busy && visible.lastOrNull()?.let { it.str("type") !in setOf("reasoning", "agentMessage", "userMessage") } == true))
+            visible.forEach { step ->
                 when (step.str("type")) {
-                    "reasoning" -> { flush(false); card.addView(thoughtRow(step)) }
-                    "agentMessage", "userMessage" -> { flush(false); card.addView(stepRow(step, false)) }
-                    else -> { group.add(step); if (index == visible.lastIndex) flush(true) }
+                    "reasoning" -> card.addView(thoughtRow(step))
+                    "agentMessage", "userMessage" -> card.addView(stepRow(step, false))
                 }
             }
-            flush(false)
             if (busy && steps.isEmpty()) card.addView(ui.text("Preparando…", 12.5f, C.TX3).apply { setPadding(dp(12), dp(10), dp(12), dp(12)) })
         }
         sink.addView(card, ui.lp(bottom = 12))
@@ -1728,6 +1725,7 @@ class MainActivity : Activity() {
     private var previewCommitted = ""
     private var previewPartial = ""
     @Volatile private var previewAlive = false
+    @Volatile private var previewHealthy = false
 
     private fun previewText() = listOf(previewCommitted, previewPartial).filter { it.isNotBlank() }.joinToString(" ").trim()
 
@@ -1739,7 +1737,7 @@ class MainActivity : Activity() {
                 else if (android.speech.SpeechRecognizer.isRecognitionAvailable(this)) android.speech.SpeechRecognizer.createSpeechRecognizer(this) else return
             val pipe = android.os.ParcelFileDescriptor.createPipe()
             previewOut = android.os.ParcelFileDescriptor.AutoCloseOutputStream(pipe[1])
-            previewCommitted = ""; previewPartial = ""; previewAlive = true
+            previewCommitted = ""; previewPartial = ""; previewAlive = true; previewHealthy = true
             recognizer.setRecognitionListener(object : android.speech.RecognitionListener {
                 override fun onReadyForSpeech(params: Bundle?) {}
                 override fun onBeginningOfSpeech() {}
@@ -1756,12 +1754,13 @@ class MainActivity : Activity() {
                     previewPartial = ""; showPreview()
                 }
                 override fun onResults(results: Bundle?) {
+                    if (voiceStage == 1) previewHealthy = false // the phone recognizer ended while the user is still talking
                     val text = results?.getStringArrayList(android.speech.SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
                     if (text.isNotBlank() && !previewText().endsWith(text)) { previewCommitted = listOf(previewCommitted, text).filter { it.isNotBlank() }.joinToString(" ") }
                     previewPartial = ""; showPreview()
                 }
-                override fun onEndOfSegmentedSession() { previewAlive = false }
-                override fun onError(error: Int) { previewAlive = false } // Whisper keeps working; only the preview stops
+                override fun onEndOfSegmentedSession() { if (voiceStage == 1) previewHealthy = false; previewAlive = false }
+                override fun onError(error: Int) { if (voiceStage == 1) previewHealthy = false; previewAlive = false } // Whisper keeps working; only the preview stops
                 override fun onEvent(eventType: Int, params: Bundle?) {}
             })
             val intent = Intent(android.speech.RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
@@ -1789,7 +1788,7 @@ class MainActivity : Activity() {
     private fun showPreview() {
         if (voiceStage != 1) return
         val text = previewText()
-        if (text.isNotBlank()) { putVoiceText(text); listenLabel.text = "“${text.takeLast(60)}”" }
+        if (text.isNotBlank() && previewHealthy) { putVoiceText(text); listenLabel.text = "“${text.takeLast(60)}”" }
     }
 
     private fun stopPreview() {
@@ -1906,11 +1905,16 @@ class MainActivity : Activity() {
         val text = data.str("text")
         val pending = data.optInt("pending"); val refining = data.optInt("refining")
         when (voiceStage) {
-            1 -> if (text.isNotBlank() && previewText().isBlank()) putVoiceText(text) // the instant preview wins while recording
+            // The instant preview wins while it works; if it stopped, the server text takes over.
+            1 -> if (text.isNotBlank() && (previewText().isBlank() || !previewHealthy)) putVoiceText(text)
             2 -> if (data.optBoolean("finished") && pending == 0) {
                 // The instant preview (phone recognizer) is usually better than the quick server pass:
                 // keep it on screen until the accurate pass arrives, instead of swapping in the quick text.
-                val keepPreview = previewText().isNotBlank() && refining > 0 && prefs.getBoolean("voiceRefine", true)
+                // Trust the preview only if it was still alive at the end and is not much shorter than
+                // the server's quick text (the phone recognizer sometimes stops mid-speech).
+                val previewWords = previewText().split(Regex("\\s+")).count { it.isNotBlank() }
+                val quickWords = text.split(Regex("\\s+")).count { it.isNotBlank() }
+                val keepPreview = previewText().isNotBlank() && previewHealthy && previewWords >= quickWords * 0.8 && refining > 0 && prefs.getBoolean("voiceRefine", true)
                 val parsed = parseVoice(if (keepPreview) previewText() else text)
                 if (parsed.command != null) { putVoiceText(""); endServerVoice(); runVoiceCommand(parsed.command, parsed.text); closeVoiceSession(); return }
                 putVoiceText(parsed.text)
