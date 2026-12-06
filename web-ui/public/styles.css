@@ -2059,3 +2059,11 @@ input[type="radio"]:disabled { opacity: .5; cursor: not-allowed; }
   background: conic-gradient(from var(--lt-angle), transparent 0deg, #a7b2ff 40deg, #7dd3fc 80deg, #c4b5fd 120deg, transparent 160deg, transparent 360deg);
   -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0); -webkit-mask-composite: xor; mask-composite: exclude; animation: lt-spin 1.8s linear infinite; }
 @keyframes lt-spin { to { --lt-angle: 360deg; } }
+.lt-badge { font-size: 11px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); }
+.lt-badge.pending { color: #f5c46b; border-color: #6b5420; } .lt-badge.approved { color: #5bd68a; border-color: #21513b; }
+.lt-badge.risk-high { color: #ff8f8f; border-color: #6b2a2a; } .lt-badge.risk-medium { color: #f5c46b; border-color: #6b5420; } .lt-badge.risk-ok { color: #5bd68a; border-color: #21513b; }
+.lt-skill.pending { border-color: #6b5420; }
+.lt-finding { border-left: 3px solid var(--line); padding: 4px 8px; margin: 4px 0; font-size: 12.5px; } .lt-finding.high { border-color: #ff7b7b; } .lt-finding.medium { border-color: #f5c46b; }
+.lt-finding code { display: block; color: var(--muted); font-size: 11.5px; white-space: pre-wrap; }
+.lt-files details { margin: 4px 0; } .lt-files summary { cursor: pointer; font-size: 13px; }
+.lt-diff { max-height: 60vh; }

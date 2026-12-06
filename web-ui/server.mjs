@@ -19,6 +19,7 @@ import { ServerTerminal } from './src/terminal/server-terminal.mjs';
 import { LocalThreadStore } from './src/threads/local-store.mjs';
 import { ProviderChat } from './src/threads/provider-chat.mjs';
 import { LocalTools } from './src/local/tools.mjs';
+import { SkillsLibrary } from './src/local/skills.mjs';
 import { setVoicePolisher } from './src/voice/transcription.mjs';
 
 const ACCOUNT_POLL_MS = 5 * 60 * 1000;
@@ -42,6 +43,10 @@ const integrations = new IntegrationService({ auth, accounts, sessions: integrat
 const assets = new StaticAssets({ publicDir: config.publicDir, prefix: config.prefix, dev: config.dev });
 localTools = await new LocalTools({ emit }).load();
 setVoicePolisher((text) => localTools.cleanTranscript(text));
+localTools.skills = new SkillsLibrary({ tools: localTools, accounts });
+providerChat.skillsIndex = () => localTools.skills.promptIndex();
+localTools.skills.sync().catch((failure) => console.error('Não foi possível sincronizar as skills:', failure.message));
+setTimeout(() => localTools.skills.reviewPending().catch(() => {}), 90_000).unref();
 // Conversation source for summaries: harness-held threads from the local store, the rest from Codex.
 localTools.threadSource = async (threadId, { limit = 12 } = {}) => {
   const record = await localThreads.get(threadId);

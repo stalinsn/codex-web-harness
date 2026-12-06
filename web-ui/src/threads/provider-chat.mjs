@@ -279,6 +279,11 @@ export class ProviderChat {
     const parts = [];
     if (account.provider !== 'codex') {
       const policies = (await Promise.all([join(config.codexHome, 'AGENTS.md'), join(record.thread.cwd, 'AGENTS.md')].map((file) => readText(file, MAX_POLICY)))).filter((policy) => policy.trim());
+      // Agents without native skills (not Claude Code / Codex) get the approved skills index.
+      if (account.provider !== 'claude-code' && typeof this.skillsIndex === 'function') {
+        const index = await this.skillsIndex().catch(() => '');
+        if (index) parts.push(index);
+      }
       if (policies.length) parts.push(`## Diretrizes da instalação (obrigatórias)\n\n${policies.join('\n\n---\n\n')}\n\nQuando estas diretrizes exigirem pedido explícito ou confirmação, explique o plano e peça a confirmação em vez de executar.`);
     }
     parts.push(`Você está conversando pelo Codex Web Harness. Pasta de trabalho: \`${record.thread.cwd}\`.`);

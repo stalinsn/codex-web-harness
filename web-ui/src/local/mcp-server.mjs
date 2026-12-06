@@ -53,6 +53,16 @@ const TOOLS = [
     inputSchema: { type: 'object', properties: { consulta: { type: 'string', description: 'O que procurar, em linguagem natural.' }, limite: { type: 'integer', description: 'Quantas conversas (padrão 6, máximo 12).' } }, required: ['consulta'] },
   },
   {
+    name: 'listar_skills',
+    description: 'Lista as skills (instruções especializadas) que o usuário aprovou no Harness, com nome e descrição. Consulte no início de tarefas para ver se alguma se aplica.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'carregar_skill',
+    description: 'Carrega as instruções completas (SKILL.md) de uma skill aprovada no Harness e o caminho da pasta com os arquivos de apoio. Use quando uma skill de listar_skills combinar com a tarefa, e siga as instruções.',
+    inputSchema: { type: 'object', properties: { nome: { type: 'string', description: 'Nome da skill (de listar_skills).' } }, required: ['nome'] },
+  },
+  {
     name: 'status_ferramentas_locais',
     description: `${MODE_HINT} Mostra quais ferramentas locais existem, se estão disponíveis e a preferência do usuário (modo econômico ou qualidade). Consulte quando estiver em dúvida entre fazer você mesmo ou usar uma ferramenta local.`,
     inputSchema: { type: 'object', properties: {} },
@@ -89,6 +99,14 @@ async function callTool(name, args = {}) {
     const { results } = await bridge('search', { query: String(args.consulta || ''), limit: args.limite });
     if (!results.length) return 'Nenhuma conversa parecida encontrada.';
     return results.map((r, i) => `${i + 1}. ${r.title || 'Conversa sem título'} (id ${r.threadId}, relevância ${r.score})${r.summary ? `\n   Resumo: ${r.summary}` : ''}\n   Trecho: ${r.snippet}`).join('\n');
+  }
+  if (name === 'listar_skills') {
+    const { skills } = await bridge('skills');
+    return skills.length ? skills.map((s) => `- ${s.name}: ${s.description || 'sem descrição'}`).join('\n') : 'Nenhuma skill aprovada ainda.';
+  }
+  if (name === 'carregar_skill') {
+    const skill = await bridge('skill', { name: String(args.nome || '') });
+    return `Skill "${skill.name}" (arquivos de apoio em ${skill.path}: ${skill.files.join(', ')})\n\n${skill.text}`;
   }
   if (name === 'status_ferramentas_locais') {
     const status = await bridge('status');

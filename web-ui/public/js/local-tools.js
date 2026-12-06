@@ -532,7 +532,7 @@ export function initLocalTools() {
   const inspector = $('#inspectorSummary');
   if (inspector && !$('#ltCenterCard')) {
     const card = document.createElement('section'); card.className = 'inspector-card lt-center-card'; card.id = 'ltCenterCard';
-    card.append(button('✦ Ferramentas locais', center, { primary: true }), button('📄 Resumo', () => summaryDialog(), { small: true }), button('🎙 Ata', minutesRecorder, { small: true }), button('✦ Imagem', generateDialog, { small: true }));
+    card.append(button('✦ Ferramentas locais', center, { primary: true }), button('📄 Resumo', () => summaryDialog(), { small: true }), button('🧩 Skills', () => skillsManager(), { small: true }), button('🎙 Ata', minutesRecorder, { small: true }), button('✦ Imagem', generateDialog, { small: true }));
     inspector.after(card);
   }
   // Live dictation button next to the existing recorder.
@@ -558,4 +558,114 @@ export function initLocalTools() {
   }
   $('#threadSearch')?.addEventListener('input', (event) => { clearTimeout(searchTimer); const q = event.target.value.trim(); searchTimer = setTimeout(() => semanticSearch(q), 600); });
   $('#clearThreadSearch')?.addEventListener('click', () => $('#ltSemantic')?.replaceChildren());
+}
+
+// ───────────────────────── Skills manager (review before install) ─────────────────────────
+const RISK = { none: ['Sem alertas', 'ok'], low: ['Risco baixo', 'low'], medium: ['Risco médio', 'medium'], high: ['Risco alto', 'high'] };
+const STATUS = { pending: 'Aguardando revisão', approved: 'Ativa', disabled: 'Desativada' };
+const TARGETS = [['claude', 'Claude'], ['codex', 'Codex'], ['others', 'Outros (Antigravity…)']];
+
+export async function skillsManager() {
+  const { el, body } = dialog('Skills', { wide: true });
+  body.innerHTML = `<p class="lt-muted">Skills são instruções especializadas (e às vezes scripts) que os agentes seguem. Toda skill importada fica em <strong>quarentena</strong> até você revisar e aprovar.</p>
+    <div class="lt-caption">Importar</div>
+    <div class="lt-row"><input class="lt-input lt-gh" placeholder="Link do GitHub: https://github.com/dono/repo/tree/main/pasta" style="flex:1"><span class="lt-gh-btn"></span></div>
+    <div class="lt-row lt-import-more"></div>
+    <div class="lt-caption">Biblioteca</div><div class="lt-skill-list"><p class="lt-muted">Carregando…</p></div>`;
+  const gh = body.querySelector('.lt-gh');
+  const imported = (list) => { toast(`${list.length} skill(s) importada(s) — revise antes de ativar.`); render(); if (list.length === 1) review(list[0].id, render); };
+  body.querySelector('.lt-gh-btn').append(button('Importar', async (event) => {
+    const b = event.target; b.disabled = true; b.textContent = 'Baixando…';
+    try { imported((await api('/api/skills/import', { method: 'POST', body: JSON.stringify({ type: 'github', url: gh.value.trim() }) })).skills); gh.value = ''; }
+    catch (error) { toast(error.message, 'error'); } finally { b.disabled = false; b.textContent = 'Importar'; }
+  }, { primary: true }));
+  const zip = document.createElement('input'); zip.type = 'file'; zip.accept = '.zip'; zip.hidden = true;
+  zip.addEventListener('change', async () => {
+    const file = zip.files[0]; zip.value = ''; if (!file) return;
+    try { imported((await api('/api/skills/import', { method: 'POST', body: JSON.stringify({ type: 'zip', name: file.name, data: await blobToBase64(file) }) })).skills); } catch (error) { toast(error.message, 'error'); }
+  });
+  body.querySelector('.lt-import-more').append(zip, button('📦 Arquivo .zip', () => zip.click(), { small: true }), button('✎ Colar ou escrever SKILL.md', () => pasteSkill(imported), { small: true }), button('↻ Sincronizar agentes', () => api('/api/skills/sync', { method: 'POST', body: '{}' }).then(() => toast('Skills sincronizadas.')), { small: true }));
+  async function render() {
+    const box = body.querySelector('.lt-skill-list');
+    const { skills } = await api('/api/skills').catch((e) => ({ skills: [], error: e.message }));
+    if (!el.open) return;
+    box.replaceChildren();
+    if (!skills.length) { box.innerHTML = '<p class="lt-muted">Nenhuma skill ainda. Importe do GitHub, de um .zip ou cole um SKILL.md.</p>'; return; }
+    for (const s of skills) {
+      const card = document.createElement('div'); card.className = `lt-card lt-skill ${s.status}`;
+      const [riskLabel, riskClass] = RISK[s.risk.level] || RISK.none;
+      const where = s.status === 'approved' ? TARGETS.filter(([k]) => s.targets?.[k]).map(([, l]) => l).join(', ') || 'nenhum agente' : '';
+      card.innerHTML = `<div class="lt-card-head"><strong>${esc(s.name)}</strong><span class="lt-badge ${s.status}">${STATUS[s.status]}</span><span class="lt-badge risk-${riskClass}">${riskLabel}</span></div>
+        <p class="lt-muted">${esc(s.description || 'Sem descrição.')}</p>
+        <p class="lt-muted">${s.source?.type === 'github' ? `GitHub · ${esc(s.source.url.replace('https://github.com/', ''))}${s.source.path ? `/${esc(s.source.path)}` : ''} @ ${esc((s.source.commit || '').slice(0, 7))}` : s.source?.type === 'zip' ? `Arquivo ${esc(s.source.name || '.zip')}` : 'Criada/colada no Harness'} · ${s.files.length} arquivo(s)${where ? ` · em: ${esc(where)}` : ''}</p>`;
+      const row = document.createElement('div'); row.className = 'lt-row';
+      row.append(button(s.status === 'pending' ? '🔍 Revisar e aprovar' : 'Ver detalhes', () => review(s.id, render), { primary: s.status === 'pending', small: true }));
+      if (s.status === 'approved') row.append(button('Desativar', () => api(`/api/skills/${s.id}/status`, { method: 'POST', body: JSON.stringify({ status: 'disabled' }) }).then(render), { small: true }));
+      if (s.status === 'disabled') row.append(button('Reativar', () => api(`/api/skills/${s.id}/status`, { method: 'POST', body: JSON.stringify({ status: 'approved' }) }).then(render).catch((e) => toast(e.message, 'error')), { small: true }));
+      if (s.source?.type === 'github') row.append(button('Procurar atualização', async () => {
+        try { const r = await api(`/api/skills/${s.id}/check-update`, { method: 'POST', body: '{}' }); if (r.upToDate) toast('Já está na versão mais recente.'); else reviewUpdate(s, render); } catch (e) { toast(e.message, 'error'); }
+      }, { small: true }));
+      if (s.update) row.append(button('⬆ Atualização disponível', () => reviewUpdate(s, render), { small: true }));
+      row.append(button('Remover', () => { if (confirm(`Remover a skill "${s.name}" da biblioteca e de todos os agentes?`)) api(`/api/skills/${s.id}`, { method: 'DELETE' }).then(render); }, { small: true }));
+      card.append(row); box.append(card);
+    }
+  }
+  render();
+}
+
+function pasteSkill(done) {
+  const { el, body } = dialog('Nova skill');
+  body.innerHTML = `<p class="lt-muted">Cole um SKILL.md completo (com o cabeçalho name/description) ou escreva as instruções e dê um nome.</p>
+    <input class="lt-input lt-name" placeholder="Nome (ex.: modo-economico)"><input class="lt-input lt-desc" placeholder="Quando usar (descrição curta)">
+    <textarea class="lt-input lt-text" rows="12" placeholder="---\nname: minha-skill\ndescription: Quando usar…\n---\n\nInstruções…"></textarea>`;
+  body.append(button('Importar para revisão', async () => {
+    try {
+      const r = await api('/api/skills/import', { method: 'POST', body: JSON.stringify({ type: 'text', name: body.querySelector('.lt-name').value, description: body.querySelector('.lt-desc').value, text: body.querySelector('.lt-text').value }) });
+      el.close(); done(r.skills);
+    } catch (error) { toast(error.message, 'error'); }
+  }, { primary: true }));
+}
+
+async function review(id, after) {
+  const { el, body } = dialog('Revisão da skill', { wide: true });
+  body.innerHTML = '<p class="lt-muted">Carregando…</p>';
+  async function draw() {
+    const { skill: s } = await api(`/api/skills/${id}`);
+    if (!el.open) return;
+    const [riskLabel, riskClass] = RISK[s.risk.level] || RISK.none;
+    body.innerHTML = `<div class="lt-card-head"><strong>${esc(s.name)}</strong><span class="lt-badge ${s.status}">${STATUS[s.status]}</span><span class="lt-badge risk-${riskClass}">${riskLabel}</span></div>
+      <p class="lt-muted">${esc(s.description || '')}</p>
+      <div class="lt-caption">Alertas automáticos</div>
+      <div>${s.findings.length ? s.findings.map((f) => `<div class="lt-finding ${f.level}"><strong>${esc(f.label)}</strong> <small>${esc(f.file)}${f.line ? `:${f.line}` : ''}</small>${f.excerpt ? `<code>${esc(f.excerpt)}</code>` : ''}</div>`).join('') : '<p class="lt-muted">Nenhum alerta.</p>'}</div>
+      <div class="lt-caption">Parecer do assistente local</div>
+      <div class="lt-markdown lt-review">${s.review ? markdown(s.review) : s.reviewing ? '<p class="lt-muted">Analisando… (atualiza sozinho)</p>' : '<p class="lt-muted">Sem parecer (assistente local desligado ou indisponível).</p>'}</div>
+      <div class="lt-caption">Arquivos</div><div class="lt-files"></div>
+      <div class="lt-caption">Ativar para</div><div class="lt-row lt-targets"></div><div class="lt-row lt-actions"></div>`;
+    const files = body.querySelector('.lt-files');
+    for (const f of s.contents) {
+      const d = document.createElement('details'); if (f.path.toLowerCase() === 'skill.md') d.open = true;
+      d.innerHTML = `<summary>${esc(f.path)} <small>${f.size} bytes</small></summary>`;
+      const pre = document.createElement('pre'); pre.className = 'lt-pre'; pre.textContent = f.binary ? '(arquivo binário)' : f.text; d.append(pre); files.append(d);
+    }
+    const targets = body.querySelector('.lt-targets'); const chosen = { ...s.targets };
+    for (const [k, l] of TARGETS) { const label = document.createElement('label'); label.className = 'lt-toggle'; label.innerHTML = `<input type="checkbox" ${chosen[k] ? 'checked' : ''}><span>${l}</span>`; label.querySelector('input').addEventListener('change', (e) => { chosen[k] = e.target.checked; }); targets.append(label); }
+    const actions = body.querySelector('.lt-actions');
+    const approve = button(s.status === 'approved' ? 'Salvar agentes' : '✓ Aprovar e ativar', async () => {
+      if (s.risk.level === 'high' && !confirm('Esta skill tem alertas de RISCO ALTO. Tem certeza de que revisou os arquivos e quer ativá-la?')) return;
+      await api(`/api/skills/${id}/approve`, { method: 'POST', body: JSON.stringify({ targets: chosen }) }); toast('Skill ativada.'); el.close(); after?.();
+    }, { primary: true });
+    actions.append(approve, button('Recusar e remover', async () => { await api(`/api/skills/${id}`, { method: 'DELETE' }); el.close(); after?.(); }));
+    if (s.reviewing) setTimeout(() => { if (el.open) draw(); }, 4000);
+  }
+  draw().catch((e) => { body.innerHTML = `<p class="lt-error">${esc(e.message)}</p>`; });
+}
+
+async function reviewUpdate(s, after) {
+  const { el, body } = dialog(`Atualização de ${s.name}`, { wide: true });
+  const { update } = await api(`/api/skills/${s.id}/update`).catch(() => ({ update: null }));
+  if (!update) { body.innerHTML = '<p class="lt-muted">Nenhuma atualização pendente.</p>'; return; }
+  const [riskLabel, riskClass] = RISK[update.risk.level] || RISK.none;
+  body.innerHTML = `<p class="lt-muted">Nova versão ${esc(update.commit.slice(0, 7))} · <span class="lt-badge risk-${riskClass}">${riskLabel}</span>. Ao aplicar, a skill volta para a quarentena até você aprovar de novo.</p><pre class="lt-pre lt-diff"></pre>`;
+  body.querySelector('.lt-diff').textContent = update.diff || '(sem diferenças de conteúdo)';
+  body.append(button('Aplicar e revisar', async () => { const r = await api(`/api/skills/${s.id}/apply-update`, { method: 'POST', body: '{}' }); el.close(); after?.(); review(r.skill.id, after); }, { primary: true }));
 }

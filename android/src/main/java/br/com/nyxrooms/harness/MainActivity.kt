@@ -3060,6 +3060,136 @@ class MainActivity : Activity() {
         }
     }
 
+    // ───────────────────────── Skills (review before install) ─────────────────────────
+
+    private fun riskLabel(level: String) = mapOf("none" to "Sem alertas", "low" to "Risco baixo", "medium" to "Risco médio", "high" to "Risco alto")[level] ?: level
+    private fun riskColor(level: String) = when (level) { "high" -> C.RED; "medium" -> C.AMBER; "low" -> C.TX2; else -> C.GREEN }
+    private fun skillStatus(status: String) = mapOf("pending" to "Aguardando revisão", "approved" to "Ativa", "disabled" to "Desativada")[status] ?: status
+
+    private fun skillsSheet() {
+        ui.sheet("Skills") { body, dialog ->
+            body.addView(ui.text("Skills são instruções especializadas (e às vezes scripts) que os agentes seguem. Toda skill importada fica em quarentena até você revisar e aprovar.", 12f, C.TX2), ui.lp(bottom = 10))
+            body.addView(ui.caption("Importar do GitHub"), ui.lp(bottom = 6))
+            val url = ui.field("https://github.com/dono/repo/tree/main/pasta")
+            body.addView(url)
+            val list = ui.column()
+            fun load() {
+                request({ api.call("/api/skills").optJSONArray("skills").objects() }, onError = { list.removeAllViews(); list.addView(ui.text(it, 13f, C.RED)) }, scoped = false) { skills ->
+                    if (!dialog.isShowing) return@request
+                    list.removeAllViews()
+                    if (skills.isEmpty()) list.addView(ui.text("Nenhuma skill ainda.", 13f, C.TX3))
+                    skills.forEach { s ->
+                        val card = ui.card(C.CARD, if (s.str("status") == "pending") 0xff6b5420.toInt() else C.LINE, 14, 12)
+                        val head = ui.row()
+                        head.addView(ui.text(s.str("name"), 14.5f, bold = true), ui.lp(0, WRAP, 1f))
+                        head.addView(ui.text(skillStatus(s.str("status")), 11f, if (s.str("status") == "pending") C.AMBER else if (s.str("status") == "approved") C.GREEN else C.TX3))
+                        card.addView(head)
+                        val risk = s.optJSONObject("risk")?.str("level").orEmpty()
+                        card.addView(ui.text(riskLabel(risk), 11.5f, riskColor(risk), bold = true), ui.lp(top = 2))
+                        card.addView(ui.text(s.str("description").ifBlank { "Sem descrição." }, 12.5f, C.TX2).apply { maxLines = 3; ellipsize = android.text.TextUtils.TruncateAt.END }, ui.lp(top = 4))
+                        card.setOnClickListener { skillReview(s.str("id")) { load() } }
+                        list.addView(card, ui.lp(bottom = 8))
+                    }
+                }
+            }
+            body.addView(ui.action("Importar", primary = true) {
+                val link = url.text.toString().trim(); if (link.isEmpty()) return@action
+                ui.toast("Baixando do GitHub…")
+                request({ api.call("/api/skills/import", obj("type" to "github", "url" to link)).optJSONArray("skills").objects() }, scoped = false) { imported ->
+                    url.text.clear(); ui.toast("${imported.size} skill(s) importada(s) — revise antes de ativar."); load()
+                    imported.singleOrNull()?.let { skillReview(it.str("id")) { load() } }
+                }
+            }, ui.lp(MATCH, dp(44), top = 8))
+            body.addView(ui.action("✎ Colar ou escrever um SKILL.md") { skillPaste { load() } }, ui.lp(MATCH, dp(42), top = 8))
+            body.addView(ui.caption("Biblioteca"), ui.lp(top = 14, bottom = 6))
+            body.addView(list)
+            load()
+        }
+    }
+
+    private fun skillPaste(done: () -> Unit) {
+        ui.sheet("Nova skill") { body, dialog ->
+            body.addView(ui.text("Cole um SKILL.md completo ou escreva as instruções e dê um nome.", 12f, C.TX2), ui.lp(bottom = 8))
+            val name = ui.field("Nome (ex.: modo-economico)"); body.addView(name)
+            val desc = ui.field("Quando usar (descrição curta)"); body.addView(desc, ui.lp(top = 8))
+            val text = ui.field("Instruções…", multi = true).apply { minLines = 6 }; body.addView(text, ui.lp(top = 8))
+            body.addView(ui.action("Importar para revisão", primary = true) {
+                request({ api.call("/api/skills/import", obj("type" to "text", "name" to name.text.toString(), "description" to desc.text.toString(), "text" to text.text.toString())).optJSONArray("skills").objects() }, scoped = false) { s ->
+                    dialog.dismiss(); done(); s.firstOrNull()?.let { skillReview(it.str("id"), done) }
+                }
+            }, ui.lp(MATCH, dp(46), top = 12))
+        }
+    }
+
+    private fun skillReview(id: String, after: () -> Unit) {
+        fullscreen { frame, dialog ->
+            val col = ui.column().apply { setPadding(dp(18), dp(52), dp(18), dp(24)) }
+            frame.addView(ScrollView(this).apply { addView(col) }, FrameLayout.LayoutParams(MATCH, MATCH))
+            fun draw() {
+                request({ api.call("/api/skills/${enc(id)}").getJSONObject("skill") }, onError = { col.removeAllViews(); col.addView(ui.text(it, 13f, C.RED)) }, scoped = false) { s ->
+                    if (!dialog.isShowing) return@request
+                    col.removeAllViews()
+                    col.addView(ui.text(s.str("name"), 20f, bold = true))
+                    val risk = s.optJSONObject("risk")?.str("level").orEmpty()
+                    col.addView(ui.text("${skillStatus(s.str("status"))} · ${riskLabel(risk)}", 12.5f, riskColor(risk), bold = true), ui.lp(top = 4))
+                    col.addView(ui.text(s.str("description"), 13f, C.TX2), ui.lp(top = 6))
+                    col.addView(ui.caption("Alertas automáticos"), ui.lp(top = 14, bottom = 6))
+                    val findings = s.optJSONArray("findings").objects()
+                    if (findings.isEmpty()) col.addView(ui.text("Nenhum alerta.", 12.5f, C.TX3))
+                    findings.forEach { f ->
+                        col.addView(ui.text("● ${f.str("label")}\n   ${f.str("file")}${if (f.optInt("line") > 0) ":${f.optInt("line")}" else ""}${f.str("excerpt").takeIf { it.isNotBlank() }?.let { "\n   $it" } ?: ""}", 12f, riskColor(f.str("level"))), ui.lp(bottom = 6))
+                    }
+                    col.addView(ui.caption("Parecer do assistente local"), ui.lp(top = 10, bottom = 6))
+                    val review = ui.column(); col.addView(review)
+                    when {
+                        s.str("review").isNotBlank() -> md.render(s.str("review"), review, 13.5f)
+                        s.optBoolean("reviewing") -> { review.addView(ui.text("Analisando… (atualiza sozinho)", 12.5f, C.TX3)); clock.postDelayed({ if (dialog.isShowing) draw() }, 4000) }
+                        else -> review.addView(ui.text("Sem parecer (assistente local desligado ou indisponível).", 12.5f, C.TX3))
+                    }
+                    col.addView(ui.caption("Arquivos"), ui.lp(top = 10, bottom = 6))
+                    s.optJSONArray("contents").objects().forEach { f ->
+                        val out = ui.text(if (f.optBoolean("binary")) "(arquivo binário)" else f.str("text"), 11.5f, C.TX2, mono = true).apply {
+                            setTextIsSelectable(true); background = ui.shape(0xff101113.toInt(), 8); setPadding(dp(8), dp(6), dp(8), dp(6))
+                            visibility = if (f.str("path").equals("SKILL.md", true)) View.VISIBLE else View.GONE
+                        }
+                        col.addView(ui.text("▸ ${f.str("path")} · ${f.optInt("size")} bytes", 12.5f, C.TX).apply { setPadding(0, dp(6), 0, dp(6)); setOnClickListener { out.visibility = if (out.visibility == View.VISIBLE) View.GONE else View.VISIBLE } })
+                        col.addView(out)
+                    }
+                    col.addView(ui.caption("Ativar para"), ui.lp(top = 12, bottom = 6))
+                    val targets = s.optJSONObject("targets") ?: JSONObject()
+                    val chosen = mutableMapOf("claude" to targets.optBoolean("claude", true), "codex" to targets.optBoolean("codex", true), "others" to targets.optBoolean("others", true))
+                    val chips = ui.column()
+                    fun drawChips() { chips.removeAllViews(); chips.addView(ui.flow(listOf("claude" to "Claude", "codex" to "Codex", "others" to "Outros (Antigravity…)").map { (k, l) -> ui.choice(l, chosen[k] == true) { chosen[k] = chosen[k] != true; drawChips() } })) }
+                    drawChips(); col.addView(chips)
+                    col.addView(ui.action(if (s.str("status") == "approved") "Salvar agentes" else "✓ Aprovar e ativar", primary = true) {
+                        val go = {
+                            request({ api.call("/api/skills/${enc(id)}/approve", obj("targets" to obj("claude" to chosen["claude"], "codex" to chosen["codex"], "others" to chosen["others"]))) }, scoped = false) { haptic(); ui.toast("Skill ativada."); dialog.dismiss(); after() }
+                        }
+                        if (risk == "high") AlertDialog.Builder(this).setTitle("Risco alto").setMessage("Esta skill tem alertas de risco alto. Tem certeza de que revisou os arquivos e quer ativá-la?").setPositiveButton("Ativar mesmo assim") { _, _ -> go() }.setNegativeButton("Cancelar", null).show() else go()
+                    }, ui.lp(MATCH, dp(48), top = 14))
+                    if (s.str("status") == "approved") col.addView(ui.action("Desativar") {
+                        request({ api.call("/api/skills/${enc(id)}/status", obj("status" to "disabled")) }, scoped = false) { dialog.dismiss(); after() }
+                    }, ui.lp(MATCH, dp(44), top = 8))
+                    if (s.optJSONObject("source")?.str("type") == "github") col.addView(ui.action("Procurar atualização") {
+                        request({ api.call("/api/skills/${enc(id)}/check-update", JSONObject()) }, scoped = false) { r ->
+                            if (r.optBoolean("upToDate")) ui.toast("Já está na versão mais recente.")
+                            else AlertDialog.Builder(this).setTitle("Atualização disponível · ${riskLabel(r.optJSONObject("risk")?.str("level").orEmpty())}")
+                                .setMessage(r.str("diff").take(3000).ifBlank { "(sem diferenças de conteúdo)" })
+                                .setPositiveButton("Aplicar e revisar") { _, _ -> request({ api.call("/api/skills/${enc(id)}/apply-update", JSONObject()) }, scoped = false) { draw() } }
+                                .setNegativeButton("Agora não", null).show()
+                        }
+                    }, ui.lp(MATCH, dp(44), top = 8))
+                    col.addView(ui.action("Recusar e remover") {
+                        AlertDialog.Builder(this).setTitle("Remover a skill?").setMessage("Ela sai da biblioteca e de todos os agentes.")
+                            .setPositiveButton("Remover") { _, _ -> request({ api.call("/api/skills/${enc(id)}", method = "DELETE") }, scoped = false) { dialog.dismiss(); after() } }
+                            .setNegativeButton("Cancelar", null).show()
+                    }, ui.lp(MATCH, dp(44), top = 8))
+                }
+            }
+            draw()
+        }
+    }
+
     // ───────────────────────── Meeting minutes ─────────────────────────
 
     private var minutesStreamer: VoiceStreamer? = null
@@ -3269,6 +3399,7 @@ class MainActivity : Activity() {
                         content.addView(card, ui.lp(bottom = 10))
                     }
 
+                    content.addView(ui.action("🧩  Skills dos agentes  ›") { dialog.dismiss(); skillsSheet() }, ui.lp(MATCH, dp(44), bottom = 8))
                     content.addView(ui.action("✦  Gerar imagem (experimental)") { dialog.dismiss(); generateImageSheet() }, ui.lp(MATCH, dp(44), bottom = 12))
                     content.addView(ui.caption("Atas de reunião"), ui.lp(top = 4, bottom = 6))
                     content.addView(ui.action("🎙  Gravar ata de reunião", primary = true) { dialog.dismiss(); minutesRecorder() }, ui.lp(MATCH, dp(46), bottom = 6))

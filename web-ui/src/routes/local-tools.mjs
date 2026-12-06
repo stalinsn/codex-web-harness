@@ -91,6 +91,13 @@ export async function handleLocalBridge(localTools, req, res, pathName) {
       if (job.status === 'failed') return fail(res, 422, job.error);
       return json(res, 200, { path: job.result.path || '', text: job.result.text ?? null, width: job.result.width, height: job.result.height, prompt: job.result.prompt || '' });
     }
+    if (req.method === 'GET' && pathName === `${LOCAL_BRIDGE_PREFIX}skills`) {
+      return json(res, 200, { skills: (await localTools.skills.list()).filter((s) => s.status === 'approved').map(({ name, description }) => ({ name, description })) });
+    }
+    if (req.method === 'POST' && pathName === `${LOCAL_BRIDGE_PREFIX}skill`) {
+      const body = await readBody(req, 4096);
+      return json(res, 200, await localTools.skills.load(String(body.name || '')));
+    }
     if (req.method === 'POST' && pathName === `${LOCAL_BRIDGE_PREFIX}ask`) {
       const body = await readBody(req, 256 * 1024);
       if (typeof body.prompt !== 'string' || !body.prompt.trim()) return fail(res, 400, 'Informe o pedido.');

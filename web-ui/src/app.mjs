@@ -3,6 +3,7 @@ import { stat as statFile } from 'node:fs/promises';
 import { join as joinPath } from 'node:path';
 import { config as appConfig } from './config.mjs';
 // HTTP request handling: auth API, session gate, JSON API routes, SSE and static files.
+import { registerSkillRoutes } from './routes/skills.mjs';
 import { registerLocalToolRoutes, handleLocalBridge, LOCAL_BRIDGE_PREFIX } from './routes/local-tools.mjs';
 import { AuthError } from './auth/auth-manager.mjs';
 import { getPublicPath, isAllowedOrigin, isSafeMethod } from './http/request.mjs';
@@ -36,6 +37,7 @@ export function createRequestHandler({ auth, codex, events, assets, accounts, or
   registerTerminalRoutes(router, deps);
   registerIntegrationRoutes(router, deps);
   registerLocalToolRoutes(router, deps);
+  registerSkillRoutes(router, deps);
 
   async function handleRequest(req, res) {
     applySecurityHeaders(res);
