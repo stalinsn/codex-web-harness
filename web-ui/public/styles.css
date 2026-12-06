@@ -2015,3 +2015,47 @@ input[type="radio"]:disabled { opacity: .5; cursor: not-allowed; }
 .turn-stop-text span { color: var(--muted); font-size: 12px; }
 .turn-stop-retry { flex: none; padding: 7px 12px; color: #eef0ff; font: inherit; font-size: 12.5px; border: 1px solid #4b5170; border-radius: 8px; background: #252838; cursor: pointer; }
 .turn-stop-retry:hover { border-color: var(--accent); }
+
+/* ───── Local tools (parity with the Android app) ───── */
+.lt-dialog { border: 1px solid var(--line); border-radius: 16px; background: var(--bg-elevated); color: var(--text); padding: 0; width: min(520px, 94vw); max-height: 88vh; }
+.lt-dialog.wide { width: min(780px, 96vw); }
+.lt-dialog::backdrop { background: rgba(0, 0, 0, .55); }
+.lt-dialog-head { display: flex; align-items: center; justify-content: space-between; padding: 14px 18px; border-bottom: 1px solid var(--line); position: sticky; top: 0; background: var(--bg-elevated); z-index: 1; }
+.lt-close { background: none; border: 0; color: var(--muted); font-size: 22px; cursor: pointer; }
+.lt-dialog-body { padding: 14px 18px 18px; overflow: auto; max-height: calc(88vh - 56px); display: flex; flex-direction: column; gap: 10px; }
+.lt-btn { border: 1px solid var(--line); background: var(--bg-input); color: var(--text); border-radius: 10px; padding: 8px 12px; cursor: pointer; font: inherit; font-size: 13px; text-decoration: none; display: inline-flex; align-items: center; gap: 6px; }
+.lt-btn:hover { background: var(--bg-hover); }
+.lt-btn.primary { background: var(--accent); color: #11131c; border-color: transparent; font-weight: 600; }
+.lt-btn.small { padding: 5px 10px; font-size: 12px; }
+.lt-btn.on { border-color: var(--accent); color: var(--accent); }
+.lt-btn:disabled { opacity: .55; cursor: progress; }
+.lt-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.lt-muted { color: var(--muted); font-size: 12.5px; margin: 0; }
+.lt-error { color: #ff9c9c; font-size: 12.5px; }
+.lt-caption { font-size: 10.5px; letter-spacing: .12em; text-transform: uppercase; color: var(--muted-soft); font-weight: 700; margin-top: 6px; }
+.lt-card { border: 1px solid var(--line); border-radius: 14px; padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; background: var(--bg-panel); }
+.lt-card-head { display: flex; align-items: center; gap: 8px; } .lt-card-head small { margin-left: auto; color: var(--muted); }
+.lt-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted-soft); } .lt-dot.ready { background: #5bd68a; } .lt-dot.loading { background: #f5c46b; } .lt-dot.off { background: #ff7b7b; }
+.lt-toggle { display: flex; gap: 10px; align-items: flex-start; padding: 6px 2px; cursor: pointer; } .lt-toggle small { display: block; color: var(--muted); font-size: 12px; }
+.lt-list-item { width: 100%; justify-content: flex-start; margin-bottom: 4px; }
+.lt-input { width: 100%; background: var(--bg-input); border: 1px solid var(--line); border-radius: 10px; color: var(--text); padding: 10px; font: inherit; resize: vertical; box-sizing: border-box; }
+.lt-pre { white-space: pre-wrap; background: var(--bg-panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px; max-height: 50vh; overflow: auto; font-size: 13px; }
+.lt-result-image { max-width: 100%; max-height: 60vh; object-fit: contain; border-radius: 12px; background: repeating-conic-gradient(#2a2b30 0 25%, #1f2024 0 50%) 0 / 18px 18px; align-self: center; }
+.lt-image-tools { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; padding: 10px; }
+.image-preview-content .lt-image-tools { background: rgba(0, 0, 0, .45); border-radius: 12px; margin-top: 8px; }
+.lt-minutes-timer { font: 600 44px ui-monospace, monospace; text-align: center; margin: 12px 0 4px; }
+.lt-markdown { line-height: 1.55; } .lt-markdown h1 { font-size: 20px; } .lt-markdown h2 { font-size: 16px; margin-top: 14px; }
+.lt-center-card { display: flex; flex-wrap: wrap; gap: 8px; } .lt-center-card .lt-btn.primary { flex: 1 1 100%; justify-content: center; }
+.lt-answer-actions { display: inline-flex; gap: 6px; margin-left: 8px; flex-wrap: wrap; }
+.lt-thread-summary { display: block; font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px; width: 100%; }
+.lt-semantic { display: flex; flex-direction: column; gap: 6px; padding: 0 10px 8px; }
+.lt-semantic-item { text-align: left; background: #151926; border: 1px solid #2a3150; border-radius: 10px; color: var(--text); padding: 8px 10px; cursor: pointer; display: flex; flex-direction: column; gap: 2px; }
+.lt-semantic-item span { font-size: 11.5px; color: var(--muted); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.lt-dictate.recording { color: #ff8f8f; box-shadow: 0 0 0 calc(2px + var(--lt-level, 0) * 6px) rgba(255, 110, 110, .35); }
+/* Moving gradient border while the accurate transcript is prepared. */
+@property --lt-angle { syntax: '<angle>'; initial-value: 0deg; inherits: false; }
+.composer.lt-shimmer { position: relative; }
+.composer.lt-shimmer::after { content: ''; position: absolute; inset: -2px; border-radius: inherit; padding: 2px; pointer-events: none;
+  background: conic-gradient(from var(--lt-angle), transparent 0deg, #a7b2ff 40deg, #7dd3fc 80deg, #c4b5fd 120deg, transparent 160deg, transparent 360deg);
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0); -webkit-mask-composite: xor; mask-composite: exclude; animation: lt-spin 1.8s linear infinite; }
+@keyframes lt-spin { to { --lt-angle: 360deg; } }

@@ -1,4 +1,5 @@
 // Entry point: bootstraps data, binds UI events and starts authentication.
+import { initLocalTools } from './local-tools.js';
 import { bindAccountEvents, refreshAccounts } from './accounts.js';
 import { api } from './api.js';
 import { bindAttachmentEvents } from './attachments.js';
@@ -131,6 +132,7 @@ async function loadBootstrap() {
 
 export function bindEvents() {
   bindAttachmentEvents();
+  try { initLocalTools(); } catch (error) { console.error('Ferramentas locais indisponíveis na página:', error); }
   bindCodeCopy();
   bindLocalPreviews();
   enhanceComposerSelects();
