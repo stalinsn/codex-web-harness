@@ -95,7 +95,7 @@ class NotifyService : Service() {
         var backoff = 3000L
         while (running) {
             val cookie = api.cookieHeader()
-            if (cookie.isEmpty()) { post("Notificações pausadas", "Entre de novo no app para voltar a receber avisos.", null); stopSelf(); return }
+            if (cookie.isEmpty()) { post("Notificações pausadas", if (api.biometricEnabled()) "Desbloqueie o app para voltar a receber avisos." else "Entre de novo no app para voltar a receber avisos.", null); stopSelf(); return }
             try {
                 val conn = URL("$BASE/api/events").openConnection() as javax.net.ssl.HttpsURLConnection
                 conn.connectTimeout = 15000

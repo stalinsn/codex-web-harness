@@ -165,3 +165,33 @@ fun cleanTerminal(raw: String): String {
     }
     return out.toString()
 }
+
+/**
+ * Animated gradient border ("shimmer") drawn as a view foreground: a light sweep travels around
+ * the composer while the accurate transcript is being prepared.
+ */
+class ShimmerBorder(private val radiusPx: Float, private val strokePx: Float) : android.graphics.drawable.Drawable() {
+    private val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply { style = android.graphics.Paint.Style.STROKE; strokeWidth = strokePx }
+    private val matrix = android.graphics.Matrix()
+    private var phase = 0f
+    private val animator = android.animation.ValueAnimator.ofFloat(0f, 360f).apply {
+        duration = 1800; repeatCount = android.animation.ValueAnimator.INFINITE; interpolator = android.view.animation.LinearInterpolator()
+        addUpdateListener { phase = it.animatedValue as Float; invalidateSelf() }
+    }
+    fun start() { if (!animator.isStarted) animator.start() }
+    fun stop() { animator.cancel() }
+    override fun draw(canvas: android.graphics.Canvas) {
+        val b = bounds; if (b.isEmpty) return
+        val cx = b.exactCenterX(); val cy = b.exactCenterY()
+        if (paint.shader == null) paint.shader = android.graphics.SweepGradient(cx, cy,
+            intArrayOf(0x00a7b2ff, 0xffa7b2ff.toInt(), 0xff7dd3fc.toInt(), 0xffc4b5fd.toInt(), 0x00a7b2ff, 0x00a7b2ff),
+            floatArrayOf(0f, 0.12f, 0.22f, 0.32f, 0.45f, 1f))
+        matrix.setRotate(phase, cx, cy); paint.shader.setLocalMatrix(matrix)
+        val half = strokePx / 2
+        canvas.drawRoundRect(b.left + half, b.top + half, b.right - half, b.bottom - half, radiusPx, radiusPx, paint)
+    }
+    override fun onBoundsChange(bounds: android.graphics.Rect) { paint.shader = null }
+    override fun setAlpha(alpha: Int) { paint.alpha = alpha }
+    override fun setColorFilter(filter: android.graphics.ColorFilter?) { paint.colorFilter = filter }
+    @Deprecated("Deprecated in Java") override fun getOpacity() = android.graphics.PixelFormat.TRANSLUCENT
+}

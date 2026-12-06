@@ -7,15 +7,22 @@ import { json, readBody } from '../http/respond.mjs';
 import { getProjects } from '../projects.mjs';
 import { mergeThreads } from './threads.mjs';
 import { subagentThreadIds } from '../threads/codex-sessions.mjs';
-import { cancelTranscription, getTranscription, startTranscription, voiceStatus } from '../voice/transcription.mjs';
+import { addVoiceChunk, cancelTranscription, closeVoiceSession, createVoiceSession, finishVoiceSession, getTranscription, getVoiceSession, startTranscription, voiceStatus } from '../voice/transcription.mjs';
 
 const JOB_ID = /^\/api\/voice\/transcriptions\/([a-f0-9-]{36})$/;
+const SESSION = (suffix = '') => new RegExp(`^/api/voice/sessions/([a-f0-9-]{36})${suffix}$`);
 
 export function registerSystemRoutes(router, { codex, localThreads }) {
   router.get('/api/voice', async ({ res }) => json(res, 200, await voiceStatus()));
   router.post('/api/voice/transcriptions', async ({ req, res }) => json(res, 202, await startTranscription(await readBody(req, limits.maxVoiceBody))));
   router.get(JOB_ID, ({ res, params: [id] }) => json(res, 200, getTranscription(id)));
   router.delete(JOB_ID, ({ res, params: [id] }) => json(res, 200, cancelTranscription(id)));
+  // Streaming dictation: the phone uploads short chunks while the user is still talking.
+  router.post('/api/voice/sessions', async ({ res }) => json(res, 201, await createVoiceSession()));
+  router.post(SESSION('/chunks'), async ({ req, res, params: [id] }) => json(res, 202, addVoiceChunk(id, await readBody(req, limits.maxVoiceBody))));
+  router.get(SESSION(), ({ res, params: [id] }) => json(res, 200, getVoiceSession(id)));
+  router.post(SESSION('/finish'), ({ res, params: [id] }) => json(res, 200, finishVoiceSession(id)));
+  router.delete(SESSION(), ({ res, params: [id] }) => json(res, 200, closeVoiceSession(id)));
 
   router.get('/api/server-health', async ({ res, url }) => json(res, 200, await getVpsHealth(url.searchParams.get('refresh') === 'true')));
   router.get('/api/health', ({ res }) => json(res, 200, { online: true, codex: codex.ready, service: 'codex-web-harness' }));

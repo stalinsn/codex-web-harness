@@ -17,7 +17,7 @@ import { clearResolvedRateLimitFailure, getEffectiveRateLimitBlock, isRateLimitE
 import { playCompletionSound } from './sound.js';
 import { rememberTurnAccount } from './responders.js';
 import { state } from './state.js';
-import { onTaskEvent, onTaskUpdated, refreshTasks } from './tasks.js';
+import { onTaskEvent, onTaskRemoved, onTaskUpdated, refreshTasks } from './tasks.js';
 import { refreshThreadList, renderThreads } from './thread-list.js';
 import { handleServerTerminalEvent, reconnectServerTerminal } from './server-terminal.js';
 import { onLoginOutput, onLoginState } from './wizard.js';
@@ -214,6 +214,7 @@ export function connectEvents() {
     else if (event.type === 'terminal-output' || event.type === 'terminal-state') handleServerTerminalEvent(event);
     else if (event.type === 'task-updated') onTaskUpdated(event.data);
     else if (event.type === 'task-event') onTaskEvent(event.data);
+    else if (event.type === 'task-removed') onTaskRemoved(event.data);
     else if (event.type === 'thread-updated') {
       const { threadId, thread } = event.data || {};
       if (threadId && thread) {

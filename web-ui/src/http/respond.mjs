@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 // JSON responses, request bodies and HTTP-aware errors.
 import { limits } from '../config.mjs';
 
@@ -6,12 +7,20 @@ export function httpError(message, statusCode = 400, extra = {}) {
 }
 
 export function json(res, status, data) {
-  res.writeHead(status, {
-    'Content-Type': 'application/json; charset=utf-8',
-    'Cache-Control': 'no-store',
-    'X-Content-Type-Options': 'nosniff',
-  });
-  res.end(JSON.stringify(data));
+  const body = JSON.stringify(data);
+  const headers = { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' };
+  // Conditional GET: clients that poll (the Android app) send If-None-Match and get an empty 304 when nothing changed.
+  if (status === 200 && res.req?.method === 'GET') {
+    const etag = `"${createHash('sha1').update(body).digest('base64url')}"`;
+    headers.ETag = etag;
+    if (String(res.req.headers['if-none-match'] || '').replace(/^W\//u, '') === etag) {
+      res.writeHead(304, { ETag: etag, 'Cache-Control': 'no-store' });
+      res.end();
+      return;
+    }
+  }
+  res.writeHead(status, headers);
+  res.end(body);
 }
 
 export function fail(res, status, message) { json(res, status, { error: message }); }

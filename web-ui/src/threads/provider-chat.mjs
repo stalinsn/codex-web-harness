@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { HANDOFF_FILE } from '../accounts/codex-usage.mjs';
+import { ANTIGRAVITY_ENCODED_EFFORT } from '../accounts/providers.mjs';
 import { PRIMARY_ID } from '../accounts/registry.mjs';
 import { ACCESS_MODES } from '../codex/access-mode.mjs';
 import { config } from '../config.mjs';
@@ -17,7 +18,6 @@ const TRANSCRIPT_TURNS = 8;
 const TRANSCRIPT_BYTES = 24_000;
 const MAX_POLICY = 12_000;
 const MAX_QUEUE = 20;
-const ANTIGRAVITY_ENCODED_EFFORT = /-(low|medium|high|xhigh|max)$/i;
 
 const readText = (path, max) => readFile(path, 'utf8').then((text) => text.slice(0, max), () => '');
 const textOf = (item) => (item.content || []).filter((part) => part.type === 'text').map((part) => part.text).join('\n');
@@ -37,12 +37,23 @@ export function transcriptOf(turns, maxBytes = TRANSCRIPT_BYTES) {
   return text;
 }
 
+/** Plain-text form of a steer input for CLIs (images become file references they can read). */
+function steerText(input) {
+  return (Array.isArray(input) ? input : []).map((part) => {
+    if (part?.type === 'text') return String(part.text || '');
+    if (part?.type === 'localImage' && part.path) return `[Imagem anexada: ${part.path}]`;
+    return '';
+  }).filter(Boolean).join('\n\n').trim();
+}
+
 export class ProviderChat {
   constructor({ store, accounts, emit }) {
     this.store = store;
     this.accounts = accounts;
     this.emit = emit;
     this.running = new Map(); // threadId -> { controller, accountId }
+    this.contextUsage = new Map(); // threadId -> snapshot in the Codex shape ({ tokenUsage: { last, modelContextWindow } })
+    this.contextWindows = new Map(); // account/model -> last context window reported by the CLI
   }
 
   isRunning(threadId) { return this.running.has(threadId); }
@@ -175,7 +186,15 @@ export class ProviderChat {
     const record = await this.store.get(threadId);
     if (!record) throw httpError('Conversa não encontrada.', 404);
     const account = this.accountFor(record, running.accountId);
-    if (account.provider !== 'codex') throw httpError(`${account.label} não aceita orientação durante a resposta; a mensagem continua na fila.`, 409);
+    if (account.provider !== 'codex') {
+      // CLIs with streaming input (Claude Code) take the message between tool calls.
+      const text = steerText(input);
+      if (typeof running.steer !== 'function' || !text || !running.steer(text)) {
+        throw httpError(`${account.label} não aceita orientação neste momento; a mensagem continua na fila.`, 409);
+      }
+      await running.recorder.recordSteeredMessage(input);
+      return { threadId, turnId: running.turnId || '', steered: true };
+    }
     const sessionId = running.sessionId || record.sessions?.[account.id] || '';
     const server = this.accounts.codexServerFor(account);
     const turnId = running.turnId || server.activeTurns.get(sessionId) || '';
@@ -232,6 +251,24 @@ export class ProviderChat {
     this.emit('thread-queue-changed', { threadId });
   }
 
+  /** Context gauge for CLI providers (Claude Code reports tokens per call and the window at the end). */
+  #trackContext(record, account, event) {
+    const threadId = record.thread.id;
+    const key = `${account.id}:${account.model || ''}`;
+    if (event.window) this.contextWindows.set(key, event.window);
+    const previous = this.contextUsage.get(threadId) || record.contextUsage || null;
+    const used = event.used ?? previous?.tokenUsage?.last?.totalTokens;
+    const window = event.window || this.contextWindows.get(key) || previous?.tokenUsage?.modelContextWindow;
+    if (!used) return;
+    const snapshot = { tokenUsage: { last: { totalTokens: used }, ...(window ? { modelContextWindow: window } : {}) }, updatedAt: new Date().toISOString() };
+    this.contextUsage.set(threadId, snapshot);
+    this.emit('thread-usage', { threadId, tokenUsage: snapshot.tokenUsage });
+    if (event.window) this.store.update(threadId, (stored) => { stored.contextUsage = snapshot; }).then(() => this.store.flush(threadId)).catch(() => {});
+  }
+
+  /** Last known context snapshot of a CLI conversation (memory first, then the saved one). */
+  contextSnapshot(threadId, record) { return this.contextUsage.get(threadId) || record?.contextUsage || null; }
+
   async #prompt(record, account, text, { handoff = false } = {}) {
     const sessionId = record.sessions[account.id] || '';
     const sessionMatchesModel = Boolean(sessionId) && record.sessionModels?.[account.id] === this.#modelLabel(account);
@@ -285,9 +322,10 @@ export class ProviderChat {
       const { prompt, sessionId } = await this.#prompt(record, account, text, { handoff });
       if (account.model) await recorder.setModel(account.model);
       outcome = await this.accounts.runSegment(account, {
-        taskId: `chat:${threadId}`, prompt, cwd: record.thread.cwd, sessionId, title: record.thread.name || record.thread.preview || 'Conversa', signal: controller.signal, accessMode,
+        taskId: `chat:${threadId}`, prompt, cwd: record.thread.cwd, sessionId, title: record.thread.name || record.thread.preview || 'Conversa', signal: controller.signal, accessMode, controls: execution,
         // Codex accounts are mirrored item by item (onCodexMessage); CLIs go through the parser events.
         onEvent: (event) => {
+          if (event.type === 'context') { this.#trackContext(record, account, event); return; }
           if (event.type === 'turn-started') {
             execution.sessionId = event.sessionId || execution.sessionId;
             execution.turnId = event.turnId || execution.turnId;

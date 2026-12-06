@@ -1,4 +1,9 @@
+import { createReadStream } from 'node:fs';
+import { stat as statFile } from 'node:fs/promises';
+import { join as joinPath } from 'node:path';
+import { config as appConfig } from './config.mjs';
 // HTTP request handling: auth API, session gate, JSON API routes, SSE and static files.
+import { registerLocalToolRoutes, handleLocalBridge, LOCAL_BRIDGE_PREFIX } from './routes/local-tools.mjs';
 import { AuthError } from './auth/auth-manager.mjs';
 import { getPublicPath, isAllowedOrigin, isSafeMethod } from './http/request.mjs';
 import { fail } from './http/respond.mjs';
@@ -16,9 +21,9 @@ import { registerTerminalRoutes } from './routes/terminal.mjs';
 import { registerThreadRoutes } from './routes/threads.mjs';
 import { registerTurnRoutes } from './routes/turns.mjs';
 
-export function createRequestHandler({ auth, codex, events, assets, accounts, orchestrator, logins, terminal, localThreads, providerChat, integrations }) {
+export function createRequestHandler({ auth, codex, events, assets, accounts, orchestrator, logins, terminal, localThreads, providerChat, integrations, localTools }) {
   const router = new Router();
-  const deps = { codex, events, accounts, orchestrator, logins, terminal, localThreads, providerChat, integrations };
+  const deps = { codex, events, accounts, orchestrator, logins, terminal, localThreads, providerChat, integrations, localTools };
   registerSystemRoutes(router, deps);
   registerLocalFileRoutes(router);
   // Harness-held conversations first: their /api/threads/ext-… routes shadow the Codex ones.
@@ -30,6 +35,7 @@ export function createRequestHandler({ auth, codex, events, assets, accounts, or
   registerTaskRoutes(router, deps);
   registerTerminalRoutes(router, deps);
   registerIntegrationRoutes(router, deps);
+  registerLocalToolRoutes(router, deps);
 
   async function handleRequest(req, res) {
     applySecurityHeaders(res);
@@ -42,6 +48,18 @@ export function createRequestHandler({ auth, codex, events, assets, accounts, or
       return fail(res, 400, 'Endereço inválido.');
     }
     if (pathName === null) return fail(res, 404, 'Rota não encontrada.');
+    // Android release files are read from disk on every request, so a new APK is live as soon
+    // as it is published (the static asset cache would otherwise need a service restart).
+    const release = /^\/(android-release\.json|android\.html|Codex-Harness-Android-[0-9.]{1,12}\.apk)$/u.exec(pathName);
+    if (release && (req.method === 'GET' || req.method === 'HEAD')) {
+      const file = joinPath(appConfig.publicDir, release[1]);
+      const info = await statFile(file).catch(() => null);
+      if (!info?.isFile()) return fail(res, 404, 'Arquivo não encontrado.');
+      const type = release[1].endsWith('.json') ? 'application/json; charset=utf-8' : release[1].endsWith('.html') ? 'text/html; charset=utf-8' : 'application/vnd.android.package-archive';
+      res.writeHead(200, { 'Content-Type': type, 'Content-Length': info.size, 'Cache-Control': release[1].endsWith('.apk') ? 'public, max-age=86400' : 'no-cache', 'X-Content-Type-Options': 'nosniff' });
+      if (req.method === 'HEAD') return res.end();
+      return createReadStream(file).pipe(res);
+    }
     if (!pathName.startsWith('/api/')) return assets.serve(req, res, pathName, url, applySecurityHeaders);
 
     if (pathName.startsWith('/api/auth/')) {
@@ -52,6 +70,8 @@ export function createRequestHandler({ auth, codex, events, assets, accounts, or
         return fail(res, 500, 'Não foi possível concluir a autenticação. Tente novamente.');
       }
     }
+    // Local tools bridge for the MCP process (loopback + bearer token, no browser session).
+    if (localTools && pathName.startsWith(LOCAL_BRIDGE_PREFIX)) return handleLocalBridge(localTools, req, res, pathName);
     // Server-to-server integration routes: own auth (password + code, then bearer token).
     if (integrations && INTEGRATION_PATHS.has(pathName)) return handleIntegrationApi(integrations, req, res, pathName);
     if (req.headers.origin && !isAllowedOrigin(req)) return fail(res, 403, 'Origem não autorizada.');

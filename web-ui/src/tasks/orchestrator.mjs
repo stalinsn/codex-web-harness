@@ -2,7 +2,7 @@
 // when an account hits its usage limit, hand the work over to the next one using the
 // .harness/HANDOFF.md written by the agents. State lives in CODEX_HOME/web-tasks/<id>/.
 import { randomUUID } from 'node:crypto';
-import { appendFile, mkdir, readdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { config } from '../config.mjs';
 import { HANDOFF_FILE } from '../accounts/codex-usage.mjs';
@@ -77,6 +77,10 @@ export class TaskOrchestrator {
     }
     for (const task of this.tasks.values()) {
       if (TERMINAL.has(task.status)) await this.#releaseThread(task).catch((error) => console.error('Não foi possível liberar uma conversa encerrada:', error.message));
+    }
+    // Finished tasks whose conversation was already deleted would otherwise keep their alert forever.
+    for (const task of [...this.tasks.values()]) {
+      if (TERMINAL.has(task.status) && task.threadId && this.localThreads && !this.localThreads.has(task.threadId)) await this.remove(task.id).catch(() => {});
     }
     for (const task of this.tasks.values()) if (ACTIVE.has(task.status)) this.#schedule(task, 2000);
     return this;
@@ -164,6 +168,25 @@ export class TaskOrchestrator {
     return this.#summary(task);
   }
 
+  /** Removes a finished task (and its alert). Running/queued tasks must be stopped first. */
+  async remove(id) {
+    const task = this.#require(id);
+    if (!TERMINAL.has(task.status) || this.running.has(id)) throw httpError('Pare a execução antes de removê-la.', 409);
+    clearTimeout(this.timers.get(id));
+    this.tasks.delete(id); this.recent.delete(id); this.timers.delete(id); this.controllers.delete(id);
+    await rm(join(tasksDir(), id), { recursive: true, force: true });
+    this.emit('task-removed', { id });
+    return { ok: true, id };
+  }
+
+  /** A deleted conversation takes its finished tasks with it. */
+  async forgetThread(threadId) {
+    if (!threadId) return;
+    for (const task of [...this.tasks.values()]) {
+      if (task.threadId === threadId && TERMINAL.has(task.status) && !this.running.has(task.id)) await this.remove(task.id).catch(() => {});
+    }
+  }
+
   /** Service shutdown: abort segments but keep tasks active so they resume on the next start. */
   stopAll() {
     this.shuttingDown = true;
@@ -180,10 +203,15 @@ export class TaskOrchestrator {
   #summary(task) {
     const last = task.segments.at(-1);
     const account = this.accounts.registry.get(task.currentAccountId);
+    let error = task.status === 'completed' ? '' : task.error;
+    if (task.status === 'failed' && last?.provider === 'antigravity'
+      && /^invalid model selection .*conflicts with --effort=/s.test(error || '')) {
+      error = 'O Antigravity recusou o nível de raciocínio configurado para o modelo. Retome a execução para tentar novamente.';
+    }
     return {
       id: task.id, title: task.title, cwd: task.cwd, status: task.status, createdAt: task.createdAt, updatedAt: task.updatedAt,
       currentAccountId: task.currentAccountId, currentAccountLabel: account?.label || '', nextAttemptAt: task.nextAttemptAt,
-      segmentCount: task.segments.length, lastOutcome: last?.outcome || '', note: task.note, error: task.error, fromThreadId: task.fromThreadId,
+      segmentCount: task.segments.length, lastOutcome: last?.outcome || '', note: task.note, error, fromThreadId: task.fromThreadId,
       order: task.order,
       threadId: task.threadId || '',
     };

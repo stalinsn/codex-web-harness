@@ -10,6 +10,7 @@ export function registerTaskRoutes(router, { orchestrator }) {
     return json(res, 201, { task: await orchestrator.create(body) });
   });
   router.get(TASK(), async ({ res, params: [id] }) => json(res, 200, { task: await orchestrator.get(id) }));
+  router.delete(TASK(), async ({ res, params: [id] }) => json(res, 200, await orchestrator.remove(id)));
   router.post(TASK('/stop'), async ({ res, params: [id] }) => json(res, 200, { task: await orchestrator.stop(id) }));
   router.post(TASK('/resume'), async ({ req, res, params: [id] }) => {
     const body = await readBody(req, 64 * 1024);

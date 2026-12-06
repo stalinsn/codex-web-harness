@@ -1,9 +1,11 @@
 // Discover model and reasoning choices using each provider's installed CLI/API.
 // Provider credentials remain in their isolated account directories.
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
 import { config } from '../config.mjs';
 import { accountEnv, commandFor } from './cli-runner.mjs';
+import { ANTIGRAVITY_ENCODED_EFFORT } from './providers.mjs';
 
 const execFileAsync = promisify(execFile);
 const CLAUDE_MODELS = ['best', 'fable', 'opus', 'sonnet', 'haiku'];
@@ -140,10 +142,11 @@ async function codexCatalog(account, accounts) {
   while (!server.ready && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 100));
   if (!server.ready) throw new Error('O app-server do Codex ainda está iniciando.');
   await server.refreshAccountData(true);
+  const defaultId = server.defaultModelId();
   const models = (server.models || []).map((item) => ({
     id: item.id || item.model,
     label: item.displayName || item.model || item.id,
-    isDefault: Boolean(item.isDefault),
+    isDefault: (item.id || item.model) === defaultId,
     efforts: normalizeEfforts(item.supportedReasoningEfforts),
     defaultEffort: item.defaultReasoningEffort || '',
     toolSupport: explicitToolSupport(item),
@@ -162,7 +165,7 @@ async function antigravityCatalog(account) {
   // Antigravity exposes Gemini effort tiers as distinct model IDs. Passing both
   // the tiered model (for example, gemini-3.8-flash-high) and --effort is invalid.
   models = models.map((model) => {
-    const encoded = /-(low|medium|high|xhigh|max)$/i.test(model.id)
+    const encoded = ANTIGRAVITY_ENCODED_EFFORT.test(model.id)
       || /\((low|medium|high|xhigh|max)\)\s*$/i.test(model.label || '');
     return encoded ? { ...model, effortEncoded: true, efforts: [], defaultEffort: '' } : model;
   });
@@ -176,11 +179,65 @@ async function antigravityCatalog(account) {
   };
 }
 
-function claudeCatalog() {
+function readClaudeModels(account) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(commandFor(account), [
+      '-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose',
+      '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
+      '--setting-sources', '', '--tools', '', '--no-session-persistence',
+    ], { cwd: config.homeDir, env: accountEnv(account), stdio: ['pipe', 'pipe', 'ignore'] });
+    const requestId = 'harness-model-catalog';
+    const lines = createInterface({ input: child.stdout });
+    const timer = setTimeout(() => finish(new Error('Tempo excedido ao consultar o catálogo do Claude.')), 12000);
+    let finished = false;
+    function finish(error, models) {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      lines.close();
+      child.stdin.destroy();
+      child.kill();
+      if (error) reject(error);
+      else resolve(models);
+    }
+    child.once('error', (error) => finish(error));
+    child.once('close', () => finish(new Error('O Claude encerrou a consulta ao catálogo.')));
+    child.stdin.once('error', (error) => finish(error));
+    lines.on('line', (line) => {
+      const message = parseJsonOutput(line);
+      if (message?.type !== 'control_response' || message.response?.request_id !== requestId) return;
+      const { response } = message;
+      if (response.subtype !== 'success' || !Array.isArray(response.response?.models)) {
+        finish(new Error('O Claude não retornou um catálogo de modelos.'));
+        return;
+      }
+      finish(null, response.response.models);
+    });
+    child.stdin.write(JSON.stringify({ type: 'control_request', request_id: requestId, request: { subtype: 'initialize' } }) + '\n');
+  });
+}
+
+async function claudeCatalog(account) {
+  try {
+    const items = await readClaudeModels(account);
+    const models = items.map((item) => ({
+      id: typeof item?.value === 'string' ? item.value : '',
+      label: item?.displayName || item?.value || '',
+      isDefault: item?.value === 'default',
+      efforts: normalizeEfforts(item?.supportedEffortLevels),
+      defaultEffort: '',
+      toolSupport: explicitToolSupport(item),
+    })).filter((item) => item.id);
+    if (models.length) return {
+      models, source: 'Claude Code CLI',
+      note: 'Modelos e níveis de raciocínio informados pela CLI desta conta.',
+    };
+  } catch { /* Older clients can still resolve the documented aliases. */ }
+
   return {
     models: CLAUDE_MODELS.map((id) => ({ id, label: ({ best: 'Best (melhor disponível)', fable: 'Fable', opus: 'Opus', sonnet: 'Sonnet', haiku: 'Haiku' })[id], efforts: CLAUDE_EFFORTS, defaultEffort: '' })),
     source: 'Opções documentadas da Claude Code CLI',
-    note: 'Aliases e níveis aceitos pela CLI. O plano e o modelo escolhido podem limitar a disponibilidade; a própria Claude confirma o acesso ao iniciar a tarefa.',
+    note: 'Não foi possível consultar a CLI. As opções abaixo são aliases de compatibilidade, com acesso e esforço sujeitos à confirmação pelo Claude.',
   };
 }
 
@@ -193,7 +250,7 @@ export async function getAccountModelCatalog(account, accounts, { refresh = fals
     let catalog;
     if (account.provider === 'codex') catalog = await codexCatalog(account, accounts);
     else if (account.provider === 'antigravity') catalog = await antigravityCatalog(account);
-    else if (account.provider === 'claude-code') catalog = claudeCatalog();
+    else if (account.provider === 'claude-code') catalog = await claudeCatalog(account);
     else catalog = {
       models: [],
       source: 'Padrão da CLI',

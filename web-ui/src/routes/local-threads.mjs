@@ -21,7 +21,8 @@ export function localContextUsage(record, chat, threadId) {
   const accountId = running?.accountId || record.lastAccountId;
   if (!accountId) return null;
   const account = chat.accounts.registry.get(accountId);
-  if (!account || account.provider !== 'codex') return null;
+  if (!account) return null;
+  if (account.provider !== 'codex') return chat.contextSnapshot?.(threadId, record) ?? null;
   const sessionId = running ? running.sessionId : record.sessions?.[accountId];
   if (!sessionId) return null;
   const home = account.primary ? chat.accounts.primaryCodex.codexHome : account.dir;
@@ -29,7 +30,7 @@ export function localContextUsage(record, chat, threadId) {
   return server?.threadContextUsage.get(sessionId) || null;
 }
 
-export function registerLocalThreadRoutes(router, { localThreads: store, providerChat: chat, codex }) {
+export function registerLocalThreadRoutes(router, { localThreads: store, providerChat: chat, codex, orchestrator, localTools }) {
   const load = async (id) => {
     const record = await store.get(id);
     if (!record) throw Object.assign(new Error('Conversa não encontrada.'), { statusCode: 404 });
@@ -89,6 +90,8 @@ export function registerLocalThreadRoutes(router, { localThreads: store, provide
       }
     }
     await store.remove(id);
+    await orchestrator?.forgetThread(id);
+    localTools?.search.forget(id);
     const projects = await getProjects();
     if (projects.some((project) => project.threadIds.includes(id))) {
       for (const project of projects) project.threadIds = project.threadIds.filter((threadId) => threadId !== id);

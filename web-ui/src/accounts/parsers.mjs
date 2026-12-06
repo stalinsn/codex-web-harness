@@ -40,6 +40,13 @@ function diagnosticText(value) {
 
 const resultText = (content) => (typeof content === 'string' ? content : Array.isArray(content) ? content.map((part) => (typeof part === 'string' ? part : part?.text || '')).join('\n') : '');
 
+/** Tokens in the model's context for one API call (prompt incl. cache + generated). */
+function claudeContextTokens(usage) {
+  if (!usage || typeof usage !== 'object') return null;
+  const total = ['input_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens', 'output_tokens'].reduce((sum, key) => sum + (Number(usage[key]) || 0), 0);
+  return total > 0 ? total : null;
+}
+
 function claudeParser() {
   let messageId = 'm0';
   const streamedText = new Map();
@@ -55,6 +62,7 @@ function claudeParser() {
       case 'stream_event': {
         const inner = event.event || {};
         if (inner.type === 'message_start' && inner.message?.id) messageId = inner.message.id;
+        if (inner.type === 'message_start') { const used = claudeContextTokens(inner.message?.usage); return used ? [{ type: 'context', used }] : []; }
         if (inner.type !== 'content_block_delta') return [];
         const key = `${messageId}:${inner.index ?? 0}`;
         if (inner.delta?.type === 'text_delta' && inner.delta.text) {
@@ -67,7 +75,9 @@ function claudeParser() {
       case 'assistant': {
         const id = event.message?.id || messageId;
         const content = Array.isArray(event.message?.content) ? event.message.content : [];
-        return content.flatMap((block, index) => {
+        const used = claudeContextTokens(event.message?.usage);
+        const contextEvents = used && !event.parent_tool_use_id ? [{ type: 'context', used }] : [];
+        return contextEvents.concat(content.flatMap((block, index) => {
           if (!block || typeof block !== 'object') return [];
           const key = `${id}:${index}`;
           if (block.type === 'text' && block.text) {
@@ -81,7 +91,7 @@ function claudeParser() {
           if (block.type === 'thinking' && block.thinking) return [{ type: 'reasoning', text: block.thinking, key }];
           if (block.type === 'tool_use') return [{ type: 'tool', id: block.id || key, name: block.name, input: block.input || {}, detail: short(block.input?.command || block.input?.file_path || block.input) }];
           return [];
-        });
+        }));
       }
       case 'user': {
         const content = Array.isArray(event.message?.content) ? event.message.content : [];
@@ -106,6 +116,9 @@ function claudeParser() {
         const text = String(event.result || '');
         const out = [];
         if (event.is_error && looksRateLimited(text)) out.push({ type: 'rate-limit', resetsAt: resetFromText(text), message: text.replace(/\|\d{10}\b/, '') });
+        // modelUsage carries the real context window of the model(s) used in the run.
+        const windows = Object.values(event.modelUsage || {}).map((entry) => Number(entry?.contextWindow) || 0).filter((value) => value > 0);
+        if (windows.length) out.push({ type: 'context', window: Math.max(...windows) });
         out.push({ type: 'result', ok: !event.is_error && event.subtype !== 'error', text, sessionId: event.session_id || '', usage: event.usage || null });
         return out;
       }

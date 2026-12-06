@@ -30,6 +30,7 @@ private val TOOL_TYPES = setOf("commandExecution", "fileChange", "webSearch", "m
 private const val PICK_IMAGES = 41
 private const val PICK_FILES = 42
 private const val ASK_MIC = 43
+private const val ASK_MIC_LIVE = 46
 private const val ASK_NOTIFY = 44
 private const val DICTATE_PHONE = 44
 
@@ -122,7 +123,11 @@ class MainActivity : Activity() {
                 TAB_CHAT -> if (threadId.isNotEmpty()) { readHistory(silent = true); pollCount++; if (isLocal() || running() || queue.isNotEmpty() || pollCount % 4 == 0) readQueue(); if (pollCount % 4 == 0) readContext(); if (!isLocal() && running() && pollCount % 2 == 0) readApprovals() }
                 TAB_TASKS -> if (pollCount++ % 3 == 0) tasksTab(refreshOnly = true)
             }
-            clock.postDelayed(this, 2500)
+            if (tab >= 0) maybeCheckUpdate()
+            // Faster while a reply is being produced or a message is in flight; relaxed otherwise.
+            val active = tab == TAB_CHAT && (running() || pendingBubble != null || sendingMessage)
+            // With the live stream connected, polling is only a safety net.
+            clock.postDelayed(this, when { liveConnected -> if (active) 5000L else 15000L; active -> 1000L; else -> 2500L })
         }
     }
 
@@ -142,20 +147,15 @@ class MainActivity : Activity() {
             setBackgroundColor(C.BG); gravity = Gravity.CENTER
             addView(ui.text("Conectando ao Nyxrooms…", 15f, C.TX2))
         })
-        request({ api.call("/api/auth/status") }, onError = { login(it) }) {
-            if (it.optBoolean("authenticated")) {
-                val deep = intent?.getStringExtra("openThread").orEmpty()
-                if (deep.isNotEmpty()) { threadId = deep; threadTitle = titleCache(deep); intent?.removeExtra("openThread") }
-                shell(if (threadId.isNotEmpty()) TAB_CHAT else TAB_PROJECTS)
-                if (NotifyService.enabled(this)) runCatching { NotifyService.start(this) }
-            } else login()
-        }
+        if (api.biometricLocked()) biometricLockScreen() else connectSession()
+
     }
 
     override fun onStart() {
         super.onStart()
         clock.post(poll)
-        if (!updateChecked) { updateChecked = true; checkUpdate(manual = false) }
+        if (api.cookieHeader().isNotEmpty()) startLive()
+        maybeCheckUpdate()
     }
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
         val active = tab == TAB_CHAT && ::scroll.isInitialized && ::history.isInitialized
@@ -171,8 +171,8 @@ class MainActivity : Activity() {
             }
         })
     }
-    override fun onStop() { clock.removeCallbacks(poll); super.onStop() }
-    override fun onDestroy() { voice.stopQuietly(); updater.release(); worker.shutdownNow(); super.onDestroy() }
+    override fun onStop() { clock.removeCallbacks(poll); stopLive(); if (voiceActive()) cancelVoice(); super.onStop() }
+    override fun onDestroy() { stopNatural(); tts?.shutdown(); recognizer?.destroy(); streamer?.cancel(); voiceUpload.shutdownNow(); voice.stopQuietly(); updater.release(); worker.shutdownNow(); super.onDestroy() }
     override fun onPause() {
         NotifyService.appVisible = false
         if (voice.recording) finishRecording(send = false)
@@ -217,6 +217,31 @@ class MainActivity : Activity() {
         val s = ((System.currentTimeMillis() - ms) / 1000).coerceAtLeast(0)
         return when { s < 60 -> "agora"; s < 3600 -> "há ${s / 60} min"; s < 86400 -> "há ${s / 3600} h"; else -> "há ${s / 86400} d" }
     }
+    private fun haptic(kind: Int = HapticFeedbackConstants.CONTEXT_CLICK) { window?.decorView?.performHapticFeedback(kind) }
+    /** Gentle breathing animation for "working" indicators. */
+    private fun pulse(view: View) {
+        android.animation.ObjectAnimator.ofFloat(view, View.ALPHA, 1f, 0.25f).apply {
+            duration = 700; repeatMode = android.animation.ValueAnimator.REVERSE; repeatCount = android.animation.ValueAnimator.INFINITE; start()
+        }
+    }
+    private fun dayKey(seconds: Double) = timestamp(seconds, "yyyyMMdd")
+    private fun dayLabel(seconds: Double): String {
+        val now = System.currentTimeMillis() / 1000.0
+        return when (dayKey(seconds)) {
+            dayKey(now) -> "Hoje"
+            dayKey(now - 86400) -> "Ontem"
+            else -> timestamp(seconds, if (timestamp(seconds, "yyyy") == timestamp(now, "yyyy")) "EEE, d 'de' MMMM" else "d 'de' MMMM 'de' yyyy").replaceFirstChar { it.uppercase() }
+        }
+    }
+    /** "Trabalhando · 12 s" keeps counting between server updates. */
+    private var liveTimer: Pair<TextView, Double>? = null
+    private val timerTick = object : Runnable {
+        override fun run() {
+            val (view, startedAt) = liveTimer ?: return
+            if (view.isAttachedToWindow && startedAt > 0) view.text = " · ${duration(((System.currentTimeMillis() / 1000.0 - startedAt) * 1000).toLong())}"
+            clock.postDelayed(this, 1000)
+        }
+    }
     private fun saveSelection() = prefs.edit().putString("accountId", accountId).putString("model", model).putString("effort", effort).apply()
     private fun saveThread() {
         prefs.edit().putString("threadId", threadId).putString("threadTitle", threadTitle).apply()
@@ -243,63 +268,144 @@ class MainActivity : Activity() {
         accounts = it.optJSONArray("accounts").objects(); rotation = it.optJSONObject("rotation") ?: JSONObject(); loadDefaultModels(); done()
     }
 
-    // Model actually in use: explicit choice › account setting › model the provider reported in this
-    // conversation › default flagged by the account's catalog. Never just "padrão" when it can be known.
-    private val defaultModels = mutableMapOf<String, String>()
-    private val defaultEfforts = mutableMapOf<String, String>()
+    private val modelCatalogs = mutableMapOf<String, List<JSONObject>>()
+    private val loadingCatalogs = mutableSetOf<String>()
+
     private fun loadDefaultModels() {
-        for (acc in accounts.filter { it.optBoolean("enabled") && it.str("model").isBlank() && defaultModels[it.str("id")].isNullOrEmpty() }) {
+        for (acc in accounts.filter { it.optBoolean("enabled") }) {
             val id = acc.str("id")
-            if (id in defaultModels) continue // request in flight; a failure clears the marker so the next refresh retries
-            defaultModels[id] = ""
-            worker.execute {
-                val def = runCatching { api.call("/api/accounts/${enc(id)}/models").optJSONArray("models").objects().firstOrNull { it.optBoolean("isDefault") } }.getOrNull()
-                val found = def?.let { it.str("label").ifBlank { it.str("id") } }.orEmpty()
-                runOnUiThread {
-                    if (found.isNotEmpty()) { defaultModels[id] = found; def?.str("defaultEffort")?.let { defaultEfforts[id] = it }; updateLive() } else defaultModels.remove(id)
-                }
+            if (id in modelCatalogs || !loadingCatalogs.add(id)) continue
+            request({ api.call("/api/accounts/${enc(id)}/models") }, scoped = false, onError = { loadingCatalogs.remove(id) }) {
+                loadingCatalogs.remove(id)
+                modelCatalogs[id] = it.optJSONArray("models").objects()
+                updateLive()
             }
         }
     }
+
+    private fun catalogModel(id: String, selection: String = ""): JSONObject? {
+        val entries = modelCatalogs[id].orEmpty()
+        val selected = selection.ifBlank { account(id)?.str("model").orEmpty() }
+        return if (selected.isNotEmpty()) entries.firstOrNull { it.str("id") == selected }
+        else entries.firstOrNull { it.optBoolean("isDefault") }
+    }
+
+    private fun modelName(id: String, selection: String): String {
+        val selected = selection.ifBlank { account(id)?.str("model").orEmpty() }
+        val entry = catalogModel(id, selection)
+        if (entry != null && entry.str("id") != "default") return entry.str("label").ifBlank { prettyModel(entry.str("id")) }
+        return selected.takeUnless { it == "default" }.orEmpty().let(::prettyModel)
+    }
+
     private fun prettyModel(id: String): String {
         Regex("^claude-(opus|sonnet|haiku|fable)-(\\d+)(?:-(\\d+))?", RegexOption.IGNORE_CASE).find(id)?.let { m ->
             return m.groupValues[1].replaceFirstChar { it.uppercase() } + " " + m.groupValues[2] + (if (m.groupValues[3].isNotEmpty()) ".${m.groupValues[3]}" else "")
         }
         return mapOf("opus" to "Opus", "sonnet" to "Sonnet", "haiku" to "Haiku", "fable" to "Fable", "best" to "Best")[id.lowercase()] ?: id
     }
-    private fun resolvedModelFor(id: String): String {
-        val acc = account(id)
-        val configured = acc?.str("model").orEmpty()
-        if (configured.isNotEmpty()) return prettyModel(configured)
-        return reportedModel(id).ifEmpty { defaultModels[id].orEmpty() }.let { if (it.isNotEmpty()) prettyModel(it) else "CLI" }
+    private fun connectSession() {
+        request({ api.call("/api/auth/status") }, onError = { if (api.biometricEnabled()) biometricLockScreen("Não foi possível verificar a sessão. Tente novamente.") else login(it) }) {
+            if (it.optBoolean("authenticated")) {
+                val deep = intent?.getStringExtra("openThread").orEmpty()
+                if (deep.isNotEmpty()) { threadId = deep; threadTitle = titleCache(deep); intent?.removeExtra("openThread") }
+                shell(if (threadId.isNotEmpty()) TAB_CHAT else TAB_PROJECTS)
+                if (NotifyService.enabled(this)) runCatching { NotifyService.start(this) }
+            } else { val wasBiometric = api.biometricEnabled(); api.clear(); login(if (wasBiometric) "Sua sessão expirou. Entre novamente." else "") }
+        }
     }
-    private fun reportedModel(accountId: String) = allTurns().lastOrNull { it.optJSONObject("account")?.str("id") == accountId && it.str("model").isNotBlank() }?.str("model").orEmpty()
-    /** Pair(model name, true when it is the account default rather than a choice). */
-    private fun resolvedModel(acc: JSONObject?): Pair<String, Boolean> {
-        if (model.isNotEmpty()) return prettyModel(model) to false
-        val configured = acc?.str("model").orEmpty()
-        if (configured.isNotEmpty()) return prettyModel(configured) to false
-        val id = acc?.str("id") ?: accountId
-        val reported = reportedModel(id).ifEmpty { defaultModels[id].orEmpty() }
-        return (if (reported.isNotEmpty()) prettyModel(reported) else "padrão da CLI") to true
+
+    /** Shared entry layout: brand centered in the upper area, actions anchored near the bottom (thumb zone). */
+    private fun entryScaffold(subtitle: String): Pair<LinearLayout, LinearLayout> {
+        val root = ui.column().apply { setPadding(dp(24), dp(24), dp(24), dp(28)) }
+        val brand = ui.column().apply { gravity = Gravity.CENTER }
+        brand.addView(ImageView(this).apply { setImageResource(R.mipmap.ic_launcher); importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO },
+            LinearLayout.LayoutParams(dp(88), dp(88)))
+        brand.addView(ui.text("Codex Harness", 28f, bold = true).apply { gravity = Gravity.CENTER }, ui.lp(top = 18, bottom = 6))
+        brand.addView(ui.text(subtitle, 15f, C.TX2).apply { gravity = Gravity.CENTER }, ui.lp())
+        root.addView(brand, ui.lp(MATCH, 0, 1f))
+        val panel = ui.column().apply { background = ui.shape(C.PANEL, 22, 1, C.LINE); setPadding(dp(18), dp(20), dp(18), dp(18)) }
+        root.addView(panel, ui.lp())
+        root.addView(ui.text("nyxrooms.com", 12f, C.TX3).apply { gravity = Gravity.CENTER }, ui.lp(top = 14))
+        setContentView(ScrollView(this).apply { isFillViewport = true; setBackgroundColor(C.BG); addView(root) })
+        return root to panel
+    }
+
+    private fun biometricAvailable(): Boolean {
+        if (Build.VERSION.SDK_INT < 30) return Build.VERSION.SDK_INT >= 28
+        return runCatching { getSystemService(android.hardware.biometrics.BiometricManager::class.java)
+            .canAuthenticate(android.hardware.biometrics.BiometricManager.Authenticators.BIOMETRIC_STRONG) == android.hardware.biometrics.BiometricManager.BIOMETRIC_SUCCESS }.getOrDefault(false)
+    }
+
+    private fun biometricLockScreen(message: String = "") {
+        epoch++; tab = -1
+        val (root, panel) = entryScaffold("Sessão protegida por biometria")
+        panel.addView(ui.text(message.ifBlank { "Toque no sensor ou use o botão abaixo para entrar." }, 14f, if (message.isBlank()) C.TX2 else C.TX).apply { gravity = Gravity.CENTER }, ui.lp(bottom = 16))
+        panel.addView(ui.action("Entrar com digital", primary = true) { unlockWithBiometric() }, ui.lp(MATCH, dp(54), bottom = 8))
+        panel.addView(ui.action("Usar senha e código") {
+            AlertDialog.Builder(this).setTitle("Entrar com senha?").setMessage("A sessão salva neste aparelho será removida. Depois entre com sua senha e o código enviado por e-mail.")
+                .setPositiveButton("Entrar") { _, _ -> NotifyService.stop(this); api.clear(); login() }.setNegativeButton("Cancelar", null).show()
+        }, ui.lp(MATCH, dp(46)))
+        // Ask for the fingerprint right away on a fresh lock screen; after an error/cancel, wait for a tap.
+        if (message.isBlank()) root.post { unlockWithBiometric() }
+    }
+
+    private fun offerBiometric() {
+        if (api.biometricEnabled() || !biometricAvailable() || prefs.getBoolean("biometricOffered", false)) return
+        prefs.edit().putBoolean("biometricOffered", true).apply()
+        AlertDialog.Builder(this).setTitle("Entrar com digital?")
+            .setMessage("Na próxima vez, o app abre com sua digital em vez de pedir senha e código. Você pode mudar isso em Visão geral › menu.")
+            .setPositiveButton("Ativar") { _, _ -> enableBiometric() }.setNegativeButton("Agora não", null).show()
+    }
+
+    private fun unlockWithBiometric() {
+        if (Build.VERSION.SDK_INT < 28) { biometricLockScreen("Biometria não disponível nesta versão do Android. Entre com senha."); return }
+        val cipher = runCatching { api.biometricCipherForUnlock() }.getOrElse { biometricLockScreen("Não consegui acessar a chave biométrica. Entre com senha e código novamente."); return }
+        biometricPrompt("Desbloquear sessão", cipher, onSuccess = { result ->
+            runCatching { api.unlockBiometric(result) }.onSuccess { connectSession() }
+                .onFailure { biometricLockScreen("Não consegui desbloquear a sessão. Entre com senha e código novamente.") }
+        }, onError = { biometricLockScreen(it) })
+    }
+
+    private fun enableBiometric() {
+        if (Build.VERSION.SDK_INT < 28) { ui.toast("A biometria precisa do Android 9 ou mais recente."); return }
+        val cipher = runCatching { api.biometricCipherForEnable() }.getOrElse { ui.toast("Não consegui preparar a biometria: ${it.message}"); return }
+        biometricPrompt("Ativar desbloqueio por biometria", cipher, onSuccess = { result ->
+            runCatching { api.enableBiometric(result) }.onSuccess { ui.toast("Biometria ativada para a sessão salva.") }
+                .onFailure { ui.toast("Não consegui ativar a biometria: ${it.message}") }
+        }, onError = { ui.toast(it) })
+    }
+
+    @android.annotation.TargetApi(28)
+    private fun biometricPrompt(title: String, cipher: javax.crypto.Cipher, onSuccess: (javax.crypto.Cipher) -> Unit, onError: (String) -> Unit) {
+        runCatching {
+        val builder = android.hardware.biometrics.BiometricPrompt.Builder(this).setTitle(title)
+            .setSubtitle("Use a biometria cadastrada neste aparelho")
+            .setNegativeButton("Cancelar", mainExecutor) { _, _ -> }
+        if (Build.VERSION.SDK_INT >= 30) builder.setAllowedAuthenticators(android.hardware.biometrics.BiometricManager.Authenticators.BIOMETRIC_STRONG)
+        val prompt = builder.build()
+        prompt.authenticate(android.hardware.biometrics.BiometricPrompt.CryptoObject(cipher), android.os.CancellationSignal(), mainExecutor,
+            object : android.hardware.biometrics.BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: android.hardware.biometrics.BiometricPrompt.AuthenticationResult) {
+                    val authenticated = result.cryptoObject?.cipher
+                    if (authenticated == null) onError("Não foi possível validar a biometria.") else onSuccess(authenticated)
+                }
+                override fun onAuthenticationError(code: Int, error: CharSequence) { onError(error.toString()) }
+            })
+        }.onFailure { onError("Não foi possível abrir a biometria: ${it.message ?: "erro do sistema"}") }
     }
 
     // ───────────────────────── Login ─────────────────────────
 
     private fun login(message: String = "", challenge: String = "", hint: String = "") {
         epoch++; tab = -1
-        val form = ui.column().apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(26), dp(24), dp(26), dp(24)) }
-        setContentView(ScrollView(this).apply { isFillViewport = true; setBackgroundColor(C.BG); addView(form) })
-        form.addView(ImageView(this).apply { setImageResource(R.mipmap.ic_launcher); importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO }, ui.lp(dp(64), dp(64)))
-        form.addView(ui.text("Codex Harness", 30f, bold = true), ui.lp(top = 16, bottom = 8))
-        form.addView(ui.text(if (challenge.isEmpty()) "Entre com sua senha do Web Harness." else "Digite o código enviado para $hint.", 16f, C.TX2), ui.lp(bottom = 24))
+        val (_, form) = entryScaffold(if (challenge.isEmpty()) "Entre com sua senha do Web Harness" else "Enviamos um código para $hint")
         val input = ui.field(if (challenge.isEmpty()) "Digite sua senha" else "Código do e-mail").apply {
             id = View.generateViewId()
             inputType = if (challenge.isEmpty()) InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD else InputType.TYPE_CLASS_NUMBER
         }
-        form.addView(ui.text(if (challenge.isEmpty()) "Senha" else "Código de verificação", 14f, bold = true).apply { labelFor = input.id }, ui.lp(bottom = 8))
+        form.addView(ui.text(if (challenge.isEmpty()) "Senha" else "Código de verificação", 13f, C.TX2, bold = true).apply { labelFor = input.id }, ui.lp(bottom = 8))
         if (challenge.isEmpty()) {
-            val passwordRow = ui.row().apply { background = ui.shape(C.PANEL, 13, 1, C.LINE) }
+            val passwordRow = ui.row().apply { background = ui.shape(C.BG, 14, 1, C.LINE) }
             input.background = null
             input.transformationMethod = PasswordTransformationMethod.getInstance()
             passwordRow.addView(input, ui.lp(0, dp(56), 1f))
@@ -318,24 +424,25 @@ class MainActivity : Activity() {
             }
             passwordRow.addView(eye, ui.lp(dp(56), dp(56)))
             form.addView(passwordRow)
-        } else form.addView(input, ui.lp(MATCH, dp(56)))
-        val status = ui.text(message, 14f, C.TX2)
+        } else form.addView(input.apply { background = ui.shape(C.BG, 14, 1, C.LINE); setPadding(dp(16), 0, dp(16), 0) }, ui.lp(MATCH, dp(56)))
+        val status = ui.text(message, 14f, C.TX2).apply { visibility = if (message.isBlank()) View.GONE else View.VISIBLE }
+        form.addView(status, ui.lp(top = 10))
         lateinit var go: TextView
-        go = ui.action(if (challenge.isEmpty()) "Enviar código" else "Entrar", primary = true) {
+        go = ui.action(if (challenge.isEmpty()) "Continuar" else "Entrar", primary = true) {
             val value = input.text.toString()
             if (value.isBlank() || !go.isEnabled) return@action
-            go.isEnabled = false; status.text = "Conectando…"
+            go.isEnabled = false; status.visibility = View.VISIBLE; status.text = "Conectando…"
             request({
                 if (challenge.isEmpty()) api.call("/api/auth/login/start", obj("password" to value))
                 else api.call("/api/auth/login/verify", obj("challengeId" to challenge, "code" to value.trim()))
             }, onError = { status.text = it; go.isEnabled = true }) {
                 input.text.clear()
-                if (challenge.isEmpty()) login(challenge = it.getString("challengeId"), hint = it.str("emailHint")) else shell(TAB_PROJECTS)
+                if (challenge.isEmpty()) login(challenge = it.getString("challengeId"), hint = it.str("emailHint"))
+                else { shell(TAB_PROJECTS); offerBiometric() }
             }
         }
-        form.addView(go, ui.lp(MATCH, dp(52), top = 16))
-        if (challenge.isNotEmpty()) form.addView(ui.action("Voltar para a senha") { login() }, ui.lp(MATCH, dp(46), top = 10))
-        form.addView(status, ui.lp(top = 12))
+        form.addView(go, ui.lp(MATCH, dp(54), top = 16))
+        if (challenge.isNotEmpty()) form.addView(ui.action("Voltar para a senha") { login() }, ui.lp(MATCH, dp(46), top = 8))
         input.imeOptions = EditorInfo.IME_ACTION_DONE
         input.setOnEditorActionListener { _, id, _ -> if (id == EditorInfo.IME_ACTION_DONE) { go.performClick(); true } else false }
     }
@@ -350,6 +457,7 @@ class MainActivity : Activity() {
         tabBar = ui.row().apply { setPadding(dp(6), dp(6), dp(6), dp(8)); setBackgroundColor(C.BG) }
         root.addView(tabBar, ui.lp())
         setContentView(root)
+        startLive()
         loadAccounts()
         show(start)
     }
@@ -379,6 +487,8 @@ class MainActivity : Activity() {
         epoch++; tab = target; historyPending = false; pollCount = 0
         NotifyService.visibleThread = if (target == TAB_CHAT) threadId else ""
         content.removeAllViews()
+        content.alpha = 0f; content.animate().alpha(1f).setDuration(140).start()
+        if (target != TAB_CHAT) { liveTimer = null; clock.removeCallbacks(timerTick) }
         drawTabs()
         when (target) {
             TAB_CHAT -> chatTab()
@@ -423,7 +533,10 @@ class MainActivity : Activity() {
     private fun openThread(id: String, title: String, cwd: String = "", accountHint: String = "") {
         followLatest = true; unseenNew = false
         threadId = id; threadTitle = title; threadCwd = cwd
+        pendingBubble = null; pendingConfirmed = false; refreshAgain = false
+        turnViews.clear(); daySeparators.clear(); streams.clear(); streamDone.clear(); clearLiveBubble()
         older = emptyList(); latest = emptyList(); queue = emptyList(); next = ""; rendered = ""; contextSnapshot = null; accessMode = ""; expanded.clear(); collapsed.clear()
+        loadHistoryCache(id)
         if (accountHint.isNotEmpty() && account(accountHint) != null) accountId = accountHint
         saveThread()
         show(TAB_CHAT)
@@ -439,7 +552,13 @@ class MainActivity : Activity() {
         val projectName = projectFor(threadCwd.ifEmpty { newCwd })
         titles.addView(ui.text("Codex › ${projectName.ifEmpty { "Sem projeto" }}", 11f, C.TX3).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END })
         titles.addView(ui.text(threadTitle.ifBlank { "Nova conversa" }, 15.5f, bold = true).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END }, ui.lp(top = 1))
+        titles.setOnClickListener { haptic(); conversationSwitcher() }
+        titles.contentDescription = "Trocar de conversa"
+        (titles.getChildAt(1) as? TextView)?.text = "${threadTitle.ifBlank { "Nova conversa" }}  ▾"
         bar.addView(titles, ui.lp(0, WRAP, 1f))
+        bar.addView(ui.iconButton(R.drawable.ic_plus, "Nova conversa neste projeto (segure para mais opções)") { haptic(); startNewChat(threadCwd.ifEmpty { newCwd }) }.apply {
+            setOnLongClickListener { haptic(HapticFeedbackConstants.LONG_PRESS); newConversationSheet(threadCwd.ifEmpty { newCwd }); true }
+        }, ui.lp(dp(40), dp(40), end = 4))
         bar.addView(ui.iconButton(R.drawable.ic_more, "Opções da conversa") { threadMenu() })
         root.addView(bar)
         root.addView(View(this).apply { setBackgroundColor(0xff1c2027.toInt()) }, ui.lp(MATCH, 1))
@@ -490,6 +609,7 @@ class MainActivity : Activity() {
 
         // Composer
         val box = ui.column().apply { background = ui.shape(C.PANEL, 22, 1, C.LINE2); setPadding(dp(10), dp(6), dp(10), dp(8)) }
+        composerBox = box
         composerHint = ui.text("", 11f, C.TX3).apply { visibility = View.GONE; setPadding(dp(4), dp(4), 0, 0) }
         box.addView(composerHint)
         composer = PasteAwareEditText(this) { uris -> addAttachmentUris(uris) }.apply {
@@ -509,6 +629,17 @@ class MainActivity : Activity() {
         recordingBar.addView(recordingTime, ui.lp(WRAP, WRAP, start = 8, end = 8))
         recordingBar.addView(ui.text("✕", 16f, C.TX3).apply { setPadding(dp(8), dp(6), dp(8), dp(6)); contentDescription = "Descartar gravação"; setOnClickListener { voice.stopQuietly(); showRecording(false); ui.toast("Gravação descartada.") } })
         box.addView(recordingBar, ui.lp())
+        listenBar = ui.row().apply { visibility = View.GONE; setPadding(dp(2), dp(4), dp(2), dp(4)) }
+        listenDot = ui.dot(C.RED, 10).also { pulse(it) }
+        listenBar.addView(listenDot, ui.lp(dp(10), dp(10), end = 8))
+        listenLabel = ui.text("Ouvindo…", 12.5f, C.TX2).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END }
+        listenBar.addView(listenLabel, ui.lp(0, WRAP, 1f))
+        listenBar.addView(ui.text("Cancelar", 12.5f, C.TX3).apply { setPadding(dp(10), dp(8), dp(10), dp(8)); setOnClickListener { cancelVoice() } })
+        listenDone = ui.action("Concluir", primary = true) { finishVoice() }
+        listenBar.addView(listenDone, ui.lp(WRAP, dp(40), start = 4))
+        listenSpinner = ProgressBar(this).apply { visibility = View.GONE; isIndeterminate = true }
+        listenBar.addView(listenSpinner, ui.lp(dp(32), dp(32), start = 8))
+        box.addView(listenBar, ui.lp())
         val tools = ui.row()
         composerRow = tools
         tools.addView(ui.iconButton(R.drawable.ic_plus, "Anexar") { attachMenu() }, ui.lp(dp(38), dp(38), end = 6))
@@ -527,24 +658,36 @@ class MainActivity : Activity() {
         }
         steerButton = steer
         tools.addView(steer, ui.lp(WRAP, WRAP, end = 8))
-        tools.addView(ui.iconButton(R.drawable.ic_mic, "Ditado e gravação", C.TX2, bordered = false) { voiceMenu() }, ui.lp(dp(40), dp(40), end = 4))
-        tools.addView(ImageButton(this).apply {
+        tools.addView(micButton(), ui.lp(dp(40), dp(40), end = 4))
+        sendButton = ImageButton(this).apply {
             setImageResource(R.drawable.ic_send); setColorFilter(C.LAV_DARK); contentDescription = "Enviar"
-            background = ui.shape(C.LAV, 13); setOnClickListener { submit() }
-        }, ui.lp(dp(42), dp(42)))
+            background = ui.shape(C.LAV, 13)
+            setOnClickListener {
+                if (composer.text.isBlank() && attachments.isEmpty()) { animate().translationX(dp(6).toFloat()).setDuration(60).withEndAction { animate().translationX(0f).setDuration(60).start() }.start(); return@setOnClickListener }
+                haptic(HapticFeedbackConstants.KEYBOARD_TAP)
+                animate().scaleX(0.86f).scaleY(0.86f).setDuration(70).withEndAction { animate().scaleX(1f).scaleY(1f).setDuration(110).start() }.start()
+                submit()
+            }
+        }
+        tools.addView(sendButton, ui.lp(dp(42), dp(42)))
         box.addView(tools, ui.lp(top = 2))
         root.addView(box, ui.lp(start = 10, end = 10, top = 6, bottom = 8))
         composer.addTextChangedListener(object : android.text.TextWatcher {
             override fun afterTextChanged(s: android.text.Editable?) {
                 prefs.edit().putString(draftKey(), s?.toString() ?: "").apply()
-                steer.visibility = if (running() && !s.isNullOrBlank() && (account(currentAnswerer())?.str("provider") == "codex" || currentAnswerer() == "codex")) View.VISIBLE else View.GONE
+                refreshSendState()
+                steer.visibility = if (running() && !s.isNullOrBlank() && canSteer()) View.VISIBLE else View.GONE
             }
             override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
             override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
         })
         updateLive()
         drawAttachments()
-        if (threadId.isNotEmpty()) { readHistory(); readQueue(); readContext(); if (!isLocal()) readApprovals() }
+        if (threadId.isNotEmpty()) {
+            if (latest.isEmpty() && older.isEmpty()) loadHistoryCache(threadId)
+            if (allTurns().isNotEmpty()) drawHistory(false) // instant: memory/disk copy, refreshed below
+            readHistory(); readQueue(); readContext(); if (!isLocal()) readApprovals()
+        }
         else history.addView(ui.text("Nova conversa em ${projectName.ifEmpty { "Geral" }}. A conversa também aparece no Web Harness.", 14f, C.TX3).apply { gravity = Gravity.CENTER }, ui.lp(top = 40))
     }
 
@@ -559,13 +702,18 @@ class MainActivity : Activity() {
         root.addView(box, ui.lp(MATCH, 0, 1f))
     }
 
+    /** Codex and Claude Code take guidance mid-answer; other CLIs only queue. */
+    private fun canSteer(): Boolean { val id = currentAnswerer(); return id == "codex" || account(id)?.str("provider") in setOf("codex", "claude-code") }
     private fun currentAnswerer(): String = allTurns().lastOrNull()?.optJSONObject("account")?.str("id")?.ifEmpty { null } ?: accountId
 
     private fun modelLabel(acc: JSONObject?): String {
-        val m = model.ifEmpty { acc?.str("model").orEmpty() }
-        val e = effort.ifEmpty { acc?.str("effort").orEmpty() }.ifEmpty { if (model.isEmpty()) defaultEfforts[acc?.str("id") ?: accountId].orEmpty() else "" }
-        val (name, isDefault) = if (m.isNotEmpty()) prettyModel(m) to false else resolvedModel(acc)
-        return listOf(acc?.str("label") ?: accountId, if (isDefault && name != "padrão da CLI") "$name (padrão)" else name, effortName(e)).filter { it.isNotBlank() }.joinToString(" · ")
+        val id = acc?.str("id") ?: accountId
+        val name = modelName(id, model).ifBlank {
+            if (id in loadingCatalogs) "Buscando modelo…" else "Modelo a confirmar"
+        }
+        val modelEffort = effort.ifBlank { if (model.isBlank()) acc?.str("effort").orEmpty() else "" }
+            .ifBlank { catalogModel(id, model)?.str("defaultEffort").orEmpty() }
+        return listOf(acc?.str("label") ?: id, name, effortName(modelEffort)).filter { it.isNotBlank() }.joinToString(" · ")
     }
     private fun effortName(e: String) = mapOf("low" to "Baixo", "medium" to "Médio", "high" to "Alto", "xhigh" to "Muito alto", "minimal" to "Mínimo", "max" to "Máx.")[e] ?: e
 
@@ -580,20 +728,28 @@ class MainActivity : Activity() {
         liveDot.background = android.graphics.drawable.GradientDrawable().apply { shape = android.graphics.drawable.GradientDrawable.OVAL; setColor(if (busy) C.LAV else C.GREEN) }
         stopButton.visibility = if (busy) View.VISIBLE else View.GONE
         settingsChip.text = modelLabel(account())
-        if (::steerButton.isInitialized && ::composer.isInitialized) steerButton.visibility = if (busy && composer.text.isNotBlank() && (account(currentAnswerer())?.str("provider") == "codex" || currentAnswerer() == "codex")) View.VISIBLE else View.GONE
+        if (::steerButton.isInitialized && ::composer.isInitialized) steerButton.visibility = if (busy && composer.text.isNotBlank() && canSteer()) View.VISIBLE else View.GONE
         val transcribing = transcribingThread == threadId
-        composerHint.visibility = if (busy || transcribing || voice.recording) View.VISIBLE else View.GONE
-        composerHint.text = if (voice.recording) "Gravando · toque em Parar e transcrever ao terminar" else if (transcribing) "Transcrevendo o áudio… aguarde" else "Em execução · Enviar coloca na fila; Orientar altera a execução atual"
+        composerHint.visibility = if (busy || transcribing || voice.recording || voiceHint.isNotEmpty()) View.VISIBLE else View.GONE
+        composerHint.text = if (voiceHint.isNotEmpty()) voiceHint else if (voice.recording) "Gravando · toque em Parar e transcrever ao terminar" else if (transcribing) "Transcrevendo o áudio… aguarde" else "Em execução · Enviar coloca na fila; Orientar altera a execução atual"
     }
 
     private fun readHistory(silent: Boolean = false, before: String = "") {
-        if (threadId.isBlank() || historyPending) return
+        if (threadId.isBlank()) return
+        if (historyPending) { if (before.isEmpty()) refreshAgain = true; return }
         historyPending = true
         val id = threadId
-        request({ api.call("/api/threads/${enc(id)}/history" + if (before.isEmpty()) "" else "?cursor=${enc(before)}") },
-            onError = { historyPending = false; if (!silent) ui.toast(it) }) { data ->
+        val path = "/api/threads/${enc(id)}/history" + if (before.isEmpty()) "" else "?cursor=${enc(before)}"
+        // Only the newest page is polled; ask for a full body whenever nothing is shown yet.
+        val conditional = before.isEmpty() && latest.isNotEmpty()
+        if (!conditional) api.forgetEtag(path)
+        request({ if (before.isEmpty()) api.callIfChanged(path) else api.call(path) },
+            onError = { historyPending = false; refreshAgain = false; if (!silent) ui.toast(it) }) { result ->
             historyPending = false
+            if (refreshAgain) { refreshAgain = false; clock.post { readHistory(silent = true) } }
             if (id != threadId) return@request
+            val data = result ?: run { updateLive(); return@request } // 304: unchanged
+            if (before.isEmpty()) saveHistoryCache(id, data)
             accessMode = data.str("accessMode")
             val turns = data.optJSONArray("turns").objects()
             data.optJSONObject("thread")?.let { t ->
@@ -737,19 +893,234 @@ class MainActivity : Activity() {
         }
     }
 
+    private var refreshAgain = false
+    private var sendButton: ImageButton? = null
+    private fun refreshSendState() {
+        val ready = ::composer.isInitialized && (composer.text.isNotBlank() || attachments.isNotEmpty())
+        sendButton?.animate()?.alpha(if (ready) 1f else 0.4f)?.setDuration(120)?.start()
+    }
+
+    // ── Disk cache of the newest page: a reopened conversation shows instantly, then refreshes. ──
+    private fun historyCacheFile(id: String) = java.io.File(cacheDir, "history-" + Integer.toHexString(id.hashCode()) + "-" + id.length + ".json")
+    private fun saveHistoryCache(id: String, data: JSONObject) {
+        val text = runCatching { data.toString() }.getOrNull() ?: return
+        if (text.length > 3_000_000) return
+        worker.execute { runCatching { historyCacheFile(id).writeText(text) } }
+    }
+    private fun loadHistoryCache(id: String): Boolean {
+        val data = runCatching { JSONObject(historyCacheFile(id).readText()) }.getOrNull() ?: return false
+        latest = data.optJSONArray("turns").objects(); next = data.str("nextCursor")
+        return latest.isNotEmpty()
+    }
+
+    // ── Live events (/api/events, the stream the web uses): the chat reacts in real time. ──
+    @Volatile private var liveRunning = false
+    @Volatile private var liveConnected = false
+    private var liveThreadWorker: Thread? = null
+    private var liveLastId = ""
+    private val streams = HashMap<String, StringBuilder>()
+    private val streamDone = HashSet<String>()
+    private var liveBubble: LinearLayout? = null
+    private var streamText: TextView? = null
+    private var liveItemId = ""
+    private var liveTurnId = ""
+    private var streamDrawQueued = false
+    private val refreshSoon = Runnable { if (tab == TAB_CHAT) readHistory(silent = true) }
+    private fun scheduleRefresh(delayMs: Long = 150) { clock.removeCallbacks(refreshSoon); clock.postDelayed(refreshSoon, delayMs) }
+
+    private fun startLive() {
+        if (liveRunning) return
+        liveRunning = true
+        liveThreadWorker = Thread({ liveLoop() }, "harness-live").apply { isDaemon = true; start() }
+    }
+    private fun stopLive() { liveRunning = false; liveConnected = false; liveThreadWorker?.interrupt(); liveThreadWorker = null }
+
+    private fun liveLoop() {
+        var backoff = 2000L
+        while (liveRunning) {
+            val cookie = api.cookieHeader()
+            if (cookie.isEmpty()) { liveRunning = false; return }
+            var conn: javax.net.ssl.HttpsURLConnection? = null
+            try {
+                conn = java.net.URL("$BASE/api/events").openConnection() as javax.net.ssl.HttpsURLConnection
+                conn.connectTimeout = 12000; conn.readTimeout = 60000 // heartbeat every 20 s
+                conn.setRequestProperty("Accept", "text/event-stream")
+                conn.setRequestProperty("Cookie", cookie)
+                if (liveLastId.isNotEmpty()) conn.setRequestProperty("Last-Event-ID", liveLastId)
+                if (conn.responseCode !in 200..299) error("HTTP ${conn.responseCode}")
+                val connectedAt = System.currentTimeMillis()
+                liveConnected = true; backoff = 2000L
+                runOnUiThread { scheduleRefresh(0) } // catch up on whatever happened while disconnected
+                conn.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
+                    val data = StringBuilder()
+                    while (liveRunning) {
+                        val line = reader.readLine() ?: break
+                        if (line.startsWith("data:")) data.append(line.substring(5).trim())
+                        else if (line.isEmpty() && data.isNotEmpty()) {
+                            val event = runCatching { JSONObject(data.toString()) }.getOrNull()
+                            data.setLength(0)
+                            if (event != null) {
+                                liveLastId = event.optString("id")
+                                // Replayed backlog only matters as "something changed"; old deltas are dropped.
+                                val fresh = eventMillis(event.optString("at")) >= connectedAt - 15_000
+                                runOnUiThread { onLiveEvent(event, fresh) }
+                            }
+                        }
+                    }
+                }
+            } catch (_: InterruptedException) { return
+            } catch (_: Exception) { /* network change or server restart: reconnect */ }
+            finally { liveConnected = false; runCatching { conn?.disconnect() } }
+            if (!liveRunning) return
+            try { Thread.sleep(backoff) } catch (_: InterruptedException) { return }
+            backoff = (backoff * 2).coerceAtMost(30_000L)
+        }
+    }
+    private fun eventMillis(at: String) = runCatching { java.time.Instant.parse(at).toEpochMilli() }.getOrDefault(0L)
+
+    private fun onLiveEvent(event: JSONObject, fresh: Boolean) {
+        if (isFinishing || isDestroyed) return
+        val type = event.optString("type")
+        val data = event.optJSONObject("data") ?: return
+        if (type == "task-updated" || type == "task-removed") { if (tab == TAB_TASKS) tasksTab(refreshOnly = true); return }
+        if (tab != TAB_CHAT || threadId.isEmpty()) return
+        val params = data.optJSONObject("params")
+        val eventThread = data.optString("threadId").ifBlank { params?.optString("threadId").orEmpty() }
+        if (eventThread != threadId) return
+        when (type) {
+            "codex-event" -> {
+                val method = data.optString("method")
+                when {
+                    method == "item/agentMessage/delta" -> if (fresh) liveDelta(params ?: return)
+                    method.endsWith("Delta") || method.endsWith("/delta") -> {} // reasoning/command output: the next item event refreshes
+                    else -> scheduleRefresh()
+                }
+            }
+            "thread-queue-changed" -> { readQueue(); scheduleRefresh() }
+            "server-request", "request-resolved" -> { if (!isLocal()) readApprovals(); scheduleRefresh() }
+            "thread-usage" -> readContext()
+            "turn-completed" -> {
+                if (fresh && prefs.getBoolean("voiceReadAnswers", false) && sentByVoice.isNotEmpty() && (sentByVoice == threadId || sentByVoice == "new")) {
+                    sentByVoice = ""
+                    data.optJSONObject("turn")?.optJSONArray("items").objects().lastOrNull { it.str("type") == "agentMessage" && it.str("text").isNotBlank() }?.let { speak(it.str("text")) }
+                        ?: clock.postDelayed({ allTurns().lastOrNull()?.optJSONArray("items").objects().lastOrNull { it.str("type") == "agentMessage" }?.let { speak(it.str("text")) } }, 1500)
+                }
+                if (fresh && data.optJSONObject("turn")?.optString("status") == "completed") haptic(HapticFeedbackConstants.CONFIRM.takeIf { Build.VERSION.SDK_INT >= 30 } ?: HapticFeedbackConstants.LONG_PRESS)
+                scheduleRefresh(0) }
+            else -> scheduleRefresh()
+        }
+    }
+
+    /** Streams the answer as it is written: plain text now, full Markdown once the item lands in history. */
+    private fun liveDelta(params: JSONObject) {
+        val itemId = params.optString("itemId").ifBlank { params.optJSONObject("item")?.optString("id").orEmpty() }
+        if (itemId.isEmpty()) return
+        if (itemId in streamDone) { scheduleRefresh(700); return }
+        streams.getOrPut(itemId) { StringBuilder() }.append(params.optString("delta"))
+        liveItemId = itemId; liveTurnId = params.optString("turnId")
+        if (streamDrawQueued) return
+        streamDrawQueued = true
+        clock.postDelayed({ streamDrawQueued = false; drawLiveBubble() }, 80)
+    }
+    private fun drawLiveBubble() {
+        if (tab != TAB_CHAT || !::history.isInitialized || liveItemId.isEmpty()) return
+        val text = streams[liveItemId]?.toString().orEmpty()
+        if (text.isBlank()) return
+        val bubble = liveBubble ?: ui.column().also { b ->
+            b.addView(ui.text("Escrevendo…", 11.5f, C.LAV, bold = true), ui.lp(bottom = 4))
+            streamText = ui.text("", 15f, C.TX).also { b.addView(it) }
+            b.layoutParams = ui.lp(top = 4, bottom = 14)
+            liveBubble = b
+        }
+        streamText?.text = text
+        if (bubble.parent !== history) { (bubble.parent as? ViewGroup)?.removeView(bubble); history.addView(bubble) }
+        else if (history.indexOfChild(bubble) != history.childCount - 1) { history.removeView(bubble); history.addView(bubble) }
+        if (followLatest) scroll.post { scroll.scrollTo(0, (history.height - scroll.height).coerceAtLeast(0)) }
+    }
+    private fun clearLiveBubble() { liveBubble?.let { (it.parent as? ViewGroup)?.removeView(it) }; liveBubble = null; streamText = null; liveItemId = "" }
+
+    /** Target of drawTurn and its helpers: the container of the turn being drawn. */
+    private lateinit var sink: LinearLayout
+    /** turnId -> (fingerprint, view). Only turns whose data or UI state changed are rebuilt. */
+    private val turnViews = HashMap<String, Pair<String, View>>()
+    private val daySeparators = HashMap<String, View>()
+    private var pendingBubble: View? = null
+    private var pendingText = ""
+    private var pendingConfirmed = false
+
     private fun drawHistory(prepend: Boolean) {
         val turns = allTurns()
-        val fingerprint = next + expanded + collapsed + turns.joinToString { it.toString() }
+        // Cheap change check: per-turn strings are reused for the per-turn cache below.
+        val turnPrints = turns.mapIndexed { index, turn ->
+            val id = turn.str("id")
+            "${index == turns.lastIndex}|${id in expanded}|${id in collapsed}|$turn"
+        }
+        val fingerprint = next + "\u0000" + turnPrints.joinToString("\u0001")
         updateLive()
-        if (fingerprint == rendered) return
+        if (pendingConfirmed) { pendingConfirmed = false; clearPendingMessage() }
+        if (fingerprint == rendered && (liveBubble == null || liveBubble?.parent === history)) return
         rendered = fingerprint
         val previousHeight = history.height
         val previousY = scroll.scrollY
         val atBottom = previousHeight - (previousY + scroll.height) < dp(120)
-        history.removeAllViews()
-        if (next.isNotEmpty()) history.addView(ui.action("Carregar mensagens anteriores") { readHistory(before = next) }, ui.lp(WRAP, dp(40), bottom = 10).apply { gravity = Gravity.CENTER_HORIZONTAL })
-        turns.forEachIndexed { index, turn -> drawTurn(turn, index == turns.lastIndex) }
-        if (turns.isEmpty()) history.addView(ui.text("Sem mensagens ainda.", 14f, C.TX3), ui.lp(top = 30))
+        val wanted = ArrayList<View>(turns.size + 2)
+        if (next.isNotEmpty()) wanted += ui.action("Carregar mensagens anteriores") { readHistory(before = next) }.apply {
+            layoutParams = ui.lp(WRAP, dp(40), bottom = 10).apply { gravity = Gravity.CENTER_HORIZONTAL }
+        }
+        val alive = HashSet<String>()
+        val firstDraw = history.childCount == 0
+        var lastDay = ""
+        turns.forEachIndexed { index, turn ->
+            val stamp = turn.optDouble("queuedAt", 0.0).takeIf { it > 0 } ?: turn.optDouble("startedAt", 0.0)
+            if (stamp.isFinite() && stamp > 0) {
+                val day = dayKey(stamp)
+                if (day != lastDay) {
+                    lastDay = day
+                    wanted += daySeparators.getOrPut(day) {
+                        ui.row().apply {
+                            gravity = Gravity.CENTER
+                            addView(ui.text(dayLabel(stamp), 11f, C.TX3, bold = true).apply { background = ui.shape(C.CARD, 10, 1, C.LINE); setPadding(dp(10), dp(3), dp(10), dp(3)) })
+                            layoutParams = ui.lp(top = 8, bottom = 10)
+                        }
+                    }
+                }
+            }
+            val id = turn.str("id").ifBlank { "#$index" }
+            alive += id
+            val cached = turnViews[id]
+            val view = if (cached != null && cached.first == turnPrints[index]) cached.second else {
+                sink = ui.column()
+                drawTurn(turn, index == turns.lastIndex)
+                sink.layoutParams = ui.lp()
+                // New turns slide in; a turn that only changed (streaming, status) just swaps.
+                if (cached == null && !firstDraw && !prepend) { sink.alpha = 0f; sink.translationY = dp(14).toFloat(); sink.animate().alpha(1f).translationY(0f).setDuration(220).start() }
+                turnViews[id] = turnPrints[index] to sink
+                sink
+            }
+            wanted += view
+        }
+        turnViews.keys.retainAll(alive)
+        // The optimistic bubble disappears once the server shows the message.
+        if (pendingBubble != null && turns.any { t -> t.optJSONArray("items").objects().any { it.str("type") == "userMessage" && it.optJSONArray("content").objects().any { c -> c.str("text").trim() == pendingText } } }) pendingBubble = null
+        pendingBubble?.let { wanted += it }
+        if (liveItemId.isNotEmpty()) {
+            val landed = turns.any { t -> t.optJSONArray("items").objects().any { it.str("id") == liveItemId && it.str("text").isNotBlank() } }
+            val last = turns.lastOrNull()
+            val finished = last != null && liveTurnId.isNotEmpty() && last.str("id") == liveTurnId && last.str("status") != "inProgress"
+            if (landed || finished) { streamDone += liveItemId; streams.remove(liveItemId); clearLiveBubble() }
+        }
+        liveBubble?.let { wanted += it }
+        if (turns.isEmpty() && pendingBubble == null) wanted += ui.text("Sem mensagens ainda.", 14f, C.TX3).apply { layoutParams = ui.lp(top = 30) }
+        // Reconcile children in place: unchanged turns keep their views (no Markdown/image rebuild).
+        var i = 0
+        while (i < wanted.size) {
+            val v = wanted[i]
+            if (i < history.childCount && history.getChildAt(i) === v) { i++; continue }
+            (v.parent as? ViewGroup)?.removeView(v)
+            history.addView(v, i)
+            i++
+        }
+        while (history.childCount > wanted.size) history.removeViewAt(history.childCount - 1)
         if (!prepend && previousHeight > 0 && !atBottom) followLatest = followLatest && atBottom
         scroll.post {
             when {
@@ -760,6 +1131,22 @@ class MainActivity : Activity() {
             updateJump()
         }
     }
+
+    /** Shows the sent message immediately, before the server confirms it. */
+    private fun showPendingMessage(text: String, files: Int) {
+        if (!::history.isInitialized || tab != TAB_CHAT) return
+        pendingBubble?.let { (it.parent as? ViewGroup)?.removeView(it) }
+        pendingText = text
+        val bubble = ui.column().apply { background = ui.shape(C.BLUE, 18, 1, C.BLUE_LINE); setPadding(dp(14), dp(10), dp(14), dp(10)); alpha = 0.75f }
+        if (text.isNotBlank()) bubble.addView(ui.text(text, 15f, 0xffeef3ff.toInt()))
+        bubble.addView(ui.text(if (files > 0) "Enviando com $files anexo${if (files > 1) "s" else ""}…" else "Enviando…", 11f, 0xffaab6dc.toInt()).apply { gravity = Gravity.END }, ui.lp(top = 6))
+        bubble.layoutParams = ui.lp(WRAP, WRAP, top = 6, bottom = 10, start = 40).apply { gravity = Gravity.END }
+        pendingBubble = bubble
+        history.addView(bubble)
+        followLatest = true
+        scroll.post { scroll.scrollTo(0, (history.height - scroll.height).coerceAtLeast(0)) }
+    }
+    private fun clearPendingMessage() { pendingBubble?.let { (it.parent as? ViewGroup)?.removeView(it) }; pendingBubble = null }
 
     private fun drawTurn(turn: JSONObject, isLast: Boolean) {
         val items = turn.optJSONArray("items").objects()
@@ -782,18 +1169,34 @@ class MainActivity : Activity() {
             val footer = ui.row()
             if (ms > 0 && !busy) footer.addView(ui.pill("⏱ Trabalhou por ${duration(ms)}"), ui.lp(WRAP, WRAP, end = 6))
             val answerText = final.str("text")
-            footer.addView(ui.pill("Copiar").apply { contentDescription = "Copiar resposta"; setPadding(dp(10), dp(4), dp(10), dp(4)); setOnClickListener { copyText(answerText) } })
+            footer.addView(ui.pill("Copiar").apply { contentDescription = "Copiar resposta"; setPadding(dp(10), dp(4), dp(10), dp(4)); setOnClickListener { haptic(); copyText(answerText) } })
+            footer.addView(ui.pill("Ouvir").apply { contentDescription = "Ouvir resposta"; setPadding(dp(10), dp(4), dp(10), dp(4)); setOnClickListener { haptic(); if (speaking()) { stopSpeaking(); text = "Ouvir" } else { speak(answerText); text = "Parar" } } }, ui.lp(WRAP, WRAP, start = 6))
+            footer.addView(ui.pill("Citar").apply { contentDescription = "Citar na próxima mensagem"; setPadding(dp(10), dp(4), dp(10), dp(4)); setOnClickListener { haptic(); quoteIntoComposer(answerText) } }, ui.lp(WRAP, WRAP, start = 6))
+            footer.addView(ui.pill("Compartilhar").apply { contentDescription = "Compartilhar resposta"; setPadding(dp(10), dp(4), dp(10), dp(4)); setOnClickListener {
+                startActivity(android.content.Intent.createChooser(android.content.Intent(android.content.Intent.ACTION_SEND).setType("text/plain").putExtra(android.content.Intent.EXTRA_TEXT, answerText), "Compartilhar resposta"))
+            } }, ui.lp(WRAP, WRAP, start = 6))
             box.addView(footer, ui.lp(WRAP, WRAP, top = 2))
-            history.addView(box, ui.lp(top = 4, bottom = 14))
+            sink.addView(box, ui.lp(top = 4, bottom = 14))
             if (isLast && !busy) decision(final.str("text"))?.let { decisionCard(it) }
         }
         if (final == null && !busy && steps.isEmpty() && status in setOf("interrupted", "failed")) stopNotice(turn, user)
         else if (status == "failed" && !turn.isNull("error")) {
             val message = turn.optJSONObject("error")?.str("message") ?: turn.str("error")
-            if (message.isNotBlank()) history.addView(ui.text(message, 12.5f, 0xffff9c9c.toInt()).apply {
+            if (message.isNotBlank()) sink.addView(ui.text(message, 12.5f, 0xffff9c9c.toInt()).apply {
                 background = ui.shape(0xff221213.toInt(), 10, 1, 0xff3d1d1e.toInt()); setPadding(dp(10), dp(8), dp(10), dp(8))
             }, ui.lp(bottom = 12))
         }
+    }
+
+    /** Puts a short quote of the answer at the top of the composer, ready for a follow-up. */
+    private fun quoteIntoComposer(text: String) {
+        if (!::composer.isInitialized) return
+        val excerpt = text.trim().lines().filter { it.isNotBlank() }.take(4).joinToString("\n") { "> " + it.take(200) }
+        val current = composer.text.toString()
+        composer.setText(if (current.isBlank()) "$excerpt\n\n" else "$excerpt\n\n$current")
+        composer.setSelection(composer.text.length)
+        composer.requestFocus()
+        (getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager).showSoftInput(composer, 0)
     }
 
     private fun providerColor(provider: String) = when (provider) { "claude-code" -> C.ORANGE; "antigravity" -> C.CYAN; else -> C.LAV }
@@ -838,7 +1241,7 @@ class MainActivity : Activity() {
             val waited = if (queuedAt > 0 && startedAt - queuedAt >= 5) " · esperou ${duration(((startedAt - queuedAt) * 1000).toLong())} na fila" else ""
             bubble.addView(ui.text("$prefix: ${messageTime(stamp)}$waited", 11f, 0xffaab6dc.toInt()).apply { gravity = Gravity.END }, ui.lp(top = 6))
         }
-        history.addView(bubble, ui.lp(WRAP, WRAP, top = 6, bottom = 10, start = 40).apply { gravity = Gravity.END })
+        sink.addView(bubble, ui.lp(WRAP, WRAP, top = 6, bottom = 10, start = 40).apply { gravity = Gravity.END })
     }
     private fun dp(f: Float) = f * resources.displayMetrics.density
 
@@ -849,11 +1252,13 @@ class MainActivity : Activity() {
         val open = if (busy || keepConversationVisible) id !in collapsed else id in expanded
         val card = ui.card(C.PANEL, C.LINE, 16, 0)
         val head = ui.row().apply { setPadding(dp(12), dp(10), dp(12), dp(10)) }
-        head.addView(ui.dot(if (busy) C.LAV else C.GREEN))
+        head.addView(ui.dot(if (busy) C.LAV else C.GREEN).also { if (busy) pulse(it) })
         val ms = if (busy) ((System.currentTimeMillis() / 1000.0 - turn.optDouble("startedAt")) * 1000).toLong()
         else turn.optLong("durationMs").takeIf { it > 0 } ?: 0
         head.addView(ui.text(if (busy) "Trabalhando" else "Trabalhou", 13f, bold = true), ui.lp(WRAP, WRAP, start = 8))
-        if (ms > 0) head.addView(ui.text(" · ${duration(ms)}", 12.5f, C.TX3))
+        val timer = ui.text(if (ms > 0) " · ${duration(ms)}" else "", 12.5f, C.TX3)
+        head.addView(timer)
+        if (busy) { liveTimer = timer to turn.optDouble("startedAt"); clock.removeCallbacks(timerTick); clock.postDelayed(timerTick, 1000) }
         head.addView(ui.space(), ui.lp(0, 1, 1f))
         head.addView(ui.text("${steps.size} etapa${if (steps.size == 1) "" else "s"} ${if (open) "▴" else "▾"}", 12f, C.TX3))
         head.setOnClickListener {
@@ -867,7 +1272,7 @@ class MainActivity : Activity() {
             list.forEachIndexed { index, step -> card.addView(stepRow(step, busy && index == list.lastIndex)) }
             if (busy && steps.isEmpty()) card.addView(ui.text("Preparando…", 12.5f, C.TX3).apply { setPadding(dp(12), dp(10), dp(12), dp(12)) })
         }
-        history.addView(card, ui.lp(bottom = 12))
+        sink.addView(card, ui.lp(bottom = 12))
     }
 
     private fun stepRow(item: JSONObject, current: Boolean): View {
@@ -943,7 +1348,7 @@ class MainActivity : Activity() {
         texts.addView(ui.text(reason.ifBlank { if (status == "failed") "A conta não devolveu resposta." else "A execução foi encerrada (parada manual ou reinício do serviço). Nada foi executado." }, 12f, C.TX2), ui.lp(top = 2))
         card.addView(texts, ui.lp(0, WRAP, 1f, end = 8))
         if (prompt.isNotEmpty()) card.addView(ui.action("Reenviar") { composer.setText(prompt); composer.setSelection(prompt.length); composer.requestFocus() }, ui.lp(WRAP, dp(38)))
-        history.addView(card, ui.lp(bottom = 14))
+        sink.addView(card, ui.lp(bottom = 14))
     }
 
     /** Same rule as the web: a question ending in "?" followed only by 2–6 list options. */
@@ -967,7 +1372,7 @@ class MainActivity : Activity() {
         val card = ui.card(0xff161a26.toInt(), 0xff33406a.toInt(), 14, 12)
         card.addView(ui.caption("Escolha uma resposta"), ui.lp(bottom = 8))
         for (option in d.second) card.addView(ui.action(option) { composer.setText(option); submit() }.apply { gravity = Gravity.CENTER_VERTICAL or Gravity.START; setPadding(dp(14), dp(10), dp(14), dp(10)) }, ui.lp(top = 4))
-        history.addView(card, ui.lp(bottom = 14))
+        sink.addView(card, ui.lp(bottom = 14))
     }
 
     private fun submit() {
@@ -981,13 +1386,20 @@ class MainActivity : Activity() {
             body.put("files", JSONArray(sending.filter { !it.image }.map { obj("name" to it.name, "mime" to it.mime, "data" to it.data) }))
         }
         if (threadId.isNotEmpty()) body.put("threadId", threadId) else if (newCwd.isNotEmpty()) body.put("cwd", newCwd)
-        if (model.isNotEmpty()) body.put("model", model)
-        if (effort.isNotEmpty()) body.put("effort", effort)
+        val modelToSend = model.ifBlank {
+            if (threadId.isEmpty() && accountId == "codex") catalogModel(accountId)?.str("id").orEmpty() else ""
+        }
+        if (modelToSend.isNotEmpty()) body.put("model", modelToSend)
+        val effortToSend = effort.ifBlank {
+            if (model.isEmpty() && modelToSend.isNotEmpty()) account()?.str("effort").orEmpty() else ""
+        }
+        if (effortToSend.isNotEmpty()) body.put("effort", effortToSend)
         val sendingThread = threadId
         val draftKey = draftKey(sendingThread)
         composer.isEnabled = false
         sendingMessage = true
-        request({ api.call("/api/turn", body) }, onError = { sendingMessage = false; if (tab == TAB_CHAT && threadId == sendingThread) composer.isEnabled = true; ui.toast(it) }, scoped = false) {
+        if (threadId.isNotEmpty()) showPendingMessage(text, sending.size)
+        request({ api.call("/api/turn", body) }, onError = { sendingMessage = false; clearPendingMessage(); if (tab == TAB_CHAT && threadId == sendingThread) composer.isEnabled = true; ui.toast(it) }, scoped = false) {
             sendingMessage = false
             if (prefs.getString(draftKey, "")?.trim() == text) prefs.edit().remove(draftKey).apply()
             if (tab == TAB_CHAT && threadId == sendingThread) {
@@ -998,6 +1410,7 @@ class MainActivity : Activity() {
             attachments.removeAll(sending); if (tab == TAB_CHAT && threadId == sendingThread) drawAttachments()
             val created = it.str("threadId")
             if (created.isNotBlank() && threadId == sendingThread && created != threadId) { threadId = created; newCwd = ""; saveThread() }
+            if (it.optBoolean("queued") || threadId != sendingThread) clearPendingMessage() else pendingConfirmed = true
             if (it.optBoolean("queued")) ui.toast("Mensagem na fila: entra quando a resposta atual terminar.")
             if (tab == TAB_CHAT && (threadId == sendingThread || threadId == created)) { readHistory(); readQueue() }
         }
@@ -1125,18 +1538,23 @@ class MainActivity : Activity() {
                 request({ api.call("/api/accounts/${enc(requestedAccount)}/models") }, onError = { if (version == catalogVersion && dialog.isShowing) { modelsBox.removeAllViews(); modelsBox.addView(ui.text("Não consegui listar os modelos: $it", 12.5f, C.TX3)) } }) { catalog ->
                     if (version == catalogVersion && dialog.isShowing) {
                         val models = catalog.optJSONArray("models").objects()
+                        modelCatalogs[requestedAccount] = models
+                        updateLive()
                         lateinit var renderModels: () -> Unit
                         renderModels = {
                             modelsBox.removeAllViews()
-                            val current = model.ifEmpty { account()?.str("model").orEmpty() }
-                            val chips = mutableListOf<View>(ui.choice(resolvedModelFor(requestedAccount).let { "Padrão da conta · $it" }, model.isEmpty()) { model = ""; effort = ""; saveSelection(); renderModels(); updateLive() })
-                            models.forEach { m -> chips += ui.choice(m.str("label").ifBlank { m.str("id") }, model.isNotEmpty() && m.str("id") == current) { model = m.str("id"); effort = m.str("defaultEffort"); saveSelection(); renderModels(); updateLive() } }
+                            val selected = catalogModel(requestedAccount, model)
+                            val defaultName = modelName(requestedAccount, "")
+                            val defaultLabel = if (defaultName.isBlank()) "Automático · modelo a confirmar" else "$defaultName (padrão)"
+                            val chips = mutableListOf<View>(ui.choice(defaultLabel, model.isEmpty()) { model = ""; effort = ""; saveSelection(); renderModels(); updateLive() })
+                            models.filter { it.str("id") != selected?.str("id") || model.isNotEmpty() }
+                                .filter { it.str("id") != "default" }
+                                .forEach { m -> chips += ui.choice(m.str("label").ifBlank { m.str("id") }, m.str("id") == model) { model = m.str("id"); effort = m.str("defaultEffort"); saveSelection(); renderModels(); updateLive() } }
                             modelsBox.addView(ui.flow(chips))
-                            val selected = models.firstOrNull { it.str("id") == current }
-                            val efforts = selected?.optJSONArray("efforts").strings().ifEmpty { if (account()?.str("provider") == "codex") listOf("low", "medium", "high", "xhigh") else emptyList() }
+                            val efforts = selected?.optJSONArray("efforts").strings()
                             if (efforts.isNotEmpty()) {
                                 modelsBox.addView(ui.caption("Esforço"), ui.lp(top = 16, bottom = 8))
-                                modelsBox.addView(ui.flow(efforts.map { e -> ui.choice(effortName(e), e == effort.ifEmpty { account()?.str("effort").orEmpty() }) { effort = e; saveSelection(); renderModels(); updateLive() } }))
+                                modelsBox.addView(ui.flow(efforts.map { e -> ui.choice(effortName(e), e == effort.ifEmpty { if (model.isEmpty()) account()?.str("effort").orEmpty() else "" }.ifEmpty { selected?.str("defaultEffort").orEmpty() }) { effort = e; saveSelection(); renderModels(); updateLive() } }))
                             }
                             catalog.str("note").takeIf { it.isNotBlank() }?.let { modelsBox.addView(ui.text(it, 11.5f, C.TX3), ui.lp(top = 12)) }
                         }
@@ -1161,6 +1579,624 @@ class MainActivity : Activity() {
 
     // ───────────────────────── Voice ─────────────────────────
 
+    // ───────────────────────── Server voice (Whisper, streaming) ─────────────────────────
+    // While you talk, the phone sends chunks cut at pauses; the server shows a fast transcript
+    // (small model) and then replaces it with an accurate one (large-v3-turbo).
+
+    private var streamer: VoiceStreamer? = null
+    private val voiceUpload = Executors.newSingleThreadExecutor()
+    @Volatile private var voiceSession = ""
+    @Volatile private var voiceUploadError = ""
+    private var voiceStage = 0 // 0 idle · 1 recording · 2 finishing (live text) · 3 refining
+    private var voiceHoldMode = false
+    private var voiceBaseText = ""
+    private var voiceLastComposite = ""
+    private var voiceEdited = false
+    private var voiceAutoSendPending = false
+    private var voiceThreadKey = ""
+    private var voiceStageSince = 0L
+    private var voicePollBusy = false
+    private var voiceHint = ""
+    private var composerBox: LinearLayout? = null
+    private var listenDone: TextView? = null
+    private var listenSpinner: ProgressBar? = null
+    private var shimmer: ShimmerBorder? = null
+
+    /** "Concluir" turns into a spinner while the last part is transcribed (no double taps). */
+    private fun setFinishing(on: Boolean) {
+        listenDone?.apply { isEnabled = !on; visibility = if (on) View.GONE else View.VISIBLE }
+        listenSpinner?.visibility = if (on) View.VISIBLE else View.GONE
+    }
+
+    /** Moving gradient around the composer while the accurate transcript is on its way. */
+    private fun setShimmer(on: Boolean) {
+        val box = composerBox ?: return
+        if (on) {
+            val s = shimmer ?: ShimmerBorder(dp(22).toFloat(), dp(2).toFloat()).also { shimmer = it }
+            box.foreground = s; s.start()
+        } else { shimmer?.stop(); box.foreground = null; shimmer = null }
+    }
+
+    private fun useGoogleVoice() = prefs.getString("voiceEngine", "server") == "google"
+    private fun voiceActive() = recognizer != null || voiceStage in 1..2
+    private fun startVoice(hold: Boolean) = if (useGoogleVoice()) startLiveDictation(hold) else startServerVoice(hold)
+    private fun finishVoice() = if (recognizer != null) finishLiveDictation() else finishServerVoice()
+    private fun cancelVoice() = if (recognizer != null) cancelLiveDictation() else cancelServerVoice()
+
+    // ── Instant on-screen preview while recording (Android 13+): the phone's recognizer reads the
+    //    same audio we send to Whisper, through a pipe, so both work from one microphone. ──
+    private var previewRecognizer: android.speech.SpeechRecognizer? = null
+    private var previewOut: java.io.OutputStream? = null
+    private var previewCommitted = ""
+    private var previewPartial = ""
+    @Volatile private var previewAlive = false
+
+    private fun previewText() = listOf(previewCommitted, previewPartial).filter { it.isNotBlank() }.joinToString(" ").trim()
+
+    private fun startPreview() {
+        if (Build.VERSION.SDK_INT < 33 || !prefs.getBoolean("voicePreview", true)) return
+        runCatching {
+            val onDevice = Build.VERSION.SDK_INT >= 33 && android.speech.SpeechRecognizer.isOnDeviceRecognitionAvailable(this)
+            val recognizer = if (onDevice) android.speech.SpeechRecognizer.createOnDeviceSpeechRecognizer(this)
+                else if (android.speech.SpeechRecognizer.isRecognitionAvailable(this)) android.speech.SpeechRecognizer.createSpeechRecognizer(this) else return
+            val pipe = android.os.ParcelFileDescriptor.createPipe()
+            previewOut = android.os.ParcelFileDescriptor.AutoCloseOutputStream(pipe[1])
+            previewCommitted = ""; previewPartial = ""; previewAlive = true
+            recognizer.setRecognitionListener(object : android.speech.RecognitionListener {
+                override fun onReadyForSpeech(params: Bundle?) {}
+                override fun onBeginningOfSpeech() {}
+                override fun onRmsChanged(rmsdB: Float) {}
+                override fun onBufferReceived(buffer: ByteArray?) {}
+                override fun onEndOfSpeech() {}
+                override fun onPartialResults(partial: Bundle?) {
+                    previewPartial = partial?.getStringArrayList(android.speech.SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
+                    showPreview()
+                }
+                override fun onSegmentResults(segment: Bundle) {
+                    val text = segment.getStringArrayList(android.speech.SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
+                    if (text.isNotBlank()) previewCommitted = listOf(previewCommitted, text).filter { it.isNotBlank() }.joinToString(" ")
+                    previewPartial = ""; showPreview()
+                }
+                override fun onResults(results: Bundle?) {
+                    val text = results?.getStringArrayList(android.speech.SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
+                    if (text.isNotBlank() && !previewText().endsWith(text)) { previewCommitted = listOf(previewCommitted, text).filter { it.isNotBlank() }.joinToString(" ") }
+                    previewPartial = ""; showPreview()
+                }
+                override fun onEndOfSegmentedSession() { previewAlive = false }
+                override fun onError(error: Int) { previewAlive = false } // Whisper keeps working; only the preview stops
+                override fun onEvent(eventType: Int, params: Bundle?) {}
+            })
+            val intent = Intent(android.speech.RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE_MODEL, android.speech.RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE, "pt-BR")
+                putExtra(android.speech.RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                putExtra(android.speech.RecognizerIntent.EXTRA_AUDIO_SOURCE, pipe[0])
+                putExtra(android.speech.RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1)
+                putExtra(android.speech.RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, android.media.AudioFormat.ENCODING_PCM_16BIT)
+                putExtra(android.speech.RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, VoiceStreamer.RATE)
+                putExtra(android.speech.RecognizerIntent.EXTRA_SEGMENTED_SESSION, android.speech.RecognizerIntent.EXTRA_AUDIO_SOURCE)
+            }
+            recognizer.startListening(intent)
+            previewRecognizer = recognizer
+        }.onFailure { stopPreview() }
+    }
+
+    /** Called from the recording thread with each 100 ms frame. */
+    private fun feedPreview(bytes: ByteArray) {
+        val out = previewOut ?: return
+        if (!previewAlive) return
+        try { out.write(bytes) } catch (_: Exception) { previewAlive = false }
+    }
+
+    private fun showPreview() {
+        if (voiceStage != 1) return
+        val text = previewText()
+        if (text.isNotBlank()) { putVoiceText(text); listenLabel.text = "“${text.takeLast(60)}”" }
+    }
+
+    private fun stopPreview() {
+        previewAlive = false
+        runCatching { previewOut?.close() }; previewOut = null
+        previewRecognizer?.let { r -> clock.postDelayed({ runCatching { r.destroy() } }, 1500) }
+        previewRecognizer = null
+    }
+
+    private fun startServerVoice(hold: Boolean) {
+        if (!::listenBar.isInitialized || tab != TAB_CHAT) return
+        if (voiceStage != 0 || transcribingThread != null || voice.recording) { ui.toast("Aguarde a gravação atual terminar."); return }
+        if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(android.Manifest.permission.RECORD_AUDIO), ASK_MIC_LIVE); return
+        }
+        stopSpeaking()
+        voiceHoldMode = hold; voiceBaseText = composer.text.toString().trim(); voiceLastComposite = composer.text.toString()
+        voiceEdited = false; voiceAutoSendPending = false; voiceUploadError = ""; voiceSession = ""; voiceHint = ""
+        voiceThreadKey = draftKey()
+        val s = VoiceStreamer(
+            onChunk = { seq, wav, final ->
+                voiceUpload.execute {
+                    if (voiceUploadError.isNotEmpty()) return@execute
+                    runCatching {
+                        val id = voiceSession.ifEmpty { error("Sem sessão de voz.") }
+                        api.call("/api/voice/sessions/${enc(id)}/chunks", obj("seq" to seq, "mime" to "audio/wav", "final" to final,
+                            "data" to android.util.Base64.encodeToString(wav, android.util.Base64.NO_WRAP)))
+                        if (final) api.call("/api/voice/sessions/${enc(id)}/finish", JSONObject())
+                    }.onFailure { voiceUploadError = it.message ?: "Falha ao enviar o áudio." }
+                }
+            },
+            onLevel = { level -> runOnUiThread { if (::listenDot.isInitialized) { listenDot.scaleX = 1f + level * 1.5f; listenDot.scaleY = 1f + level * 1.5f } } },
+            onPcm = { feedPreview(it) },
+        )
+        voiceUpload.execute {
+            runCatching { voiceSession = api.call("/api/voice/sessions", JSONObject()).str("id") }
+                .onFailure { voiceUploadError = it.message ?: "A transcrição no servidor está indisponível." }
+        }
+        runCatching { s.start() }.onFailure { ui.toast("Não consegui usar o microfone: ${it.message}"); return }
+        streamer = s
+        voiceStage = 1; voiceStageSince = System.currentTimeMillis()
+        startPreview()
+        listenBar.visibility = View.VISIBLE; composerRow.visibility = View.GONE
+        listenLabel.text = if (hold) "Gravando · solte para ${if (prefs.getBoolean("holdSends", true)) "enviar" else "parar"}" else "Gravando · fale à vontade, toque em Concluir"
+        window.decorView.keepScreenOn = true
+        clock.removeCallbacks(voicePoll); clock.postDelayed(voicePoll, 900)
+    }
+
+    private fun finishServerVoice() {
+        if (voiceStage != 1) return
+        voiceStage = 2; voiceStageSince = System.currentTimeMillis()
+        streamer?.stop()
+        stopPreview()
+        if (streamer?.heardSpeech == false && (streamer?.elapsedMs ?: 0) < 1500) { cancelServerVoice(); ui.toast("Gravação curta demais."); return }
+        listenLabel.text = "Transcrevendo o final…"
+        setFinishing(true)
+    }
+
+    private fun cancelServerVoice() {
+        streamer?.cancel(); streamer = null
+        val id = voiceSession
+        if (id.isNotEmpty()) worker.execute { runCatching { api.call("/api/voice/sessions/${enc(id)}", method = "DELETE") } }
+        if (voiceStage in 1..2 && ::composer.isInitialized && draftKey() == voiceThreadKey) { composer.setText(voiceBaseText); composer.setSelection(composer.text.length) }
+        endServerVoice()
+    }
+
+    private fun endServerVoice() {
+        clock.removeCallbacks(voicePoll)
+        setFinishing(false); setShimmer(false)
+        stopPreview()
+        streamer = null; voiceStage = 0; voiceSession = ""; voiceAutoSendPending = false; voiceHint = ""
+        if (::listenBar.isInitialized) { listenBar.visibility = View.GONE; composerRow.visibility = View.VISIBLE }
+        window.decorView.keepScreenOn = false
+        updateLive()
+    }
+
+    private val voicePoll = object : Runnable {
+        override fun run() {
+            if (voiceStage == 0) return
+            if (voiceUploadError.isNotEmpty()) { val m = voiceUploadError; cancelServerVoice(); AlertDialog.Builder(this@MainActivity).setTitle("Não consegui transcrever").setMessage("$m\n\nVocê pode usar o ditado do Google no menu de voz.").setPositiveButton("OK", null).show(); return }
+            val s = streamer
+            if (voiceStage == 1 && s != null) {
+                val sec = s.elapsedMs / 1000
+                listenLabel.text = "${if (voiceHoldMode) "Solte para terminar" else "Gravando"} · ${sec / 60}:${"%02d".format(sec % 60)}"
+                if (s.elapsedMs >= VoiceStreamer.MAX_SECONDS * 1000L - 500) finishServerVoice()
+            }
+            val id = voiceSession
+            if (id.isNotEmpty() && !voicePollBusy) {
+                voicePollBusy = true
+                worker.execute {
+                    val data = runCatching { api.call("/api/voice/sessions/${enc(id)}") }.getOrNull()
+                    runOnUiThread { voicePollBusy = false; if (data != null && id == voiceSession) onVoiceSession(data) }
+                }
+            }
+            // Give up waiting on the accurate pass after a while: the live text stays.
+            if (voiceStage == 3 && System.currentTimeMillis() - voiceStageSince > 45_000) { finalizeServerVoice(null); return }
+            clock.postDelayed(this, if (voiceStage == 1) 900L else 600L)
+        }
+    }
+
+    /** Puts the transcript in the composer unless the user edited it meanwhile. */
+    private fun putVoiceText(text: String) {
+        val composite = listOf(voiceBaseText, text).filter { it.isNotBlank() }.joinToString(" ")
+        if (tab != TAB_CHAT || !::composer.isInitialized || draftKey() != voiceThreadKey) {
+            prefs.edit().putString(voiceThreadKey, composite).apply(); return
+        }
+        if (voiceEdited) return
+        if (composer.text.toString() != voiceLastComposite) { voiceEdited = true; return }
+        composer.setText(composite); composer.setSelection(composer.text.length)
+        voiceLastComposite = composer.text.toString()
+    }
+
+    private fun onVoiceSession(data: JSONObject) {
+        val text = data.str("text")
+        val pending = data.optInt("pending"); val refining = data.optInt("refining")
+        when (voiceStage) {
+            1 -> if (text.isNotBlank() && previewText().isBlank()) putVoiceText(text) // the instant preview wins while recording
+            2 -> if (data.optBoolean("finished") && pending == 0) {
+                val parsed = parseVoice(text)
+                if (parsed.command != null) { putVoiceText(""); endServerVoice(); runVoiceCommand(parsed.command, parsed.text); closeVoiceSession(); return }
+                putVoiceText(parsed.text)
+                if (parsed.text.isBlank() && refining == 0) { endServerVoice(); closeVoiceSession(); ui.toast("Não identifiquei fala. Tente de novo."); return }
+                voiceAutoSendPending = parsed.send || (voiceHoldMode && prefs.getBoolean("holdSends", true)) || (!voiceHoldMode && prefs.getBoolean("voiceAutoSend", false))
+                if (refining == 0 || !prefs.getBoolean("voiceRefine", true)) { finalizeServerVoice(null); return }
+                if (voiceAutoSendPending && !prefs.getBoolean("waitRefine", true)) { finalizeServerVoice(null); return }
+                // Live text is ready: hand the composer back while the accurate pass finishes.
+                voiceStage = 3; voiceStageSince = System.currentTimeMillis()
+                setFinishing(false); setShimmer(true)
+                listenBar.visibility = View.GONE; composerRow.visibility = View.VISIBLE; window.decorView.keepScreenOn = false
+                voiceHint = if (voiceAutoSendPending) "✨ Refinando o texto antes de enviar… toque em Enviar para mandar já" else "✨ Refinando o texto com o modelo preciso…"
+                updateLive()
+            }
+            3 -> if (refining == 0) finalizeServerVoice(text)
+        }
+    }
+
+    private fun finalizeServerVoice(refined: String?) {
+        if (refined != null) {
+            val parsed = parseVoice(refined)
+            if (parsed.text.isNotBlank()) putVoiceText(parsed.text)
+        }
+        val send = voiceAutoSendPending && !voiceEdited
+        val key = voiceThreadKey
+        closeVoiceSession()
+        endServerVoice()
+        if (send && ::composer.isInitialized && draftKey() == key && composer.text.isNotBlank()) { sentByVoice = threadId.ifEmpty { "new" }; haptic(); submit() }
+        else if (refined != null && !voiceEdited) ui.toast("Texto refinado.")
+    }
+
+    private fun closeVoiceSession() {
+        val id = voiceSession
+        if (id.isNotEmpty()) worker.execute { runCatching { api.call("/api/voice/sessions/${enc(id)}", method = "DELETE") } }
+    }
+
+    // ── Voice commands shared by both engines ──
+    private class VoiceParse(val text: String, val send: Boolean, val command: String?)
+
+    private fun parseVoice(raw: String): VoiceParse {
+        val br = Locale("pt", "BR")
+        var text = raw.trim()
+        val plain = text.lowercase(br).trimEnd('.', '!', ',', '?', ' ')
+        if (plain in setOf("cancelar", "cancela", "apagar", "apaga", "descartar")) return VoiceParse("", false, "cancel")
+        if (plain in setOf("parar execução", "parar a execução", "interromper", "parar resposta", "parar a resposta")) return VoiceParse("", false, "stop")
+        if (plain.startsWith("nova conversa sem projeto")) return VoiceParse(text.split(Regex("\\s+")).drop(4).joinToString(" ").trimStart(',', ':', '.', ' '), true, "new-noproject")
+        if (plain.startsWith("nova conversa")) return VoiceParse(text.split(Regex("\\s+")).drop(2).joinToString(" ").trimStart(',', ':', '.', ' '), true, "new")
+        val sendWords = listOf("pode enviar", "enviar", "envia", "manda", "mandar")
+        val word = sendWords.firstOrNull { plain == it || plain.endsWith(" $it") }
+        if (word != null) {
+            val cut = text.lowercase(br).lastIndexOf(word)
+            if (cut >= 0) text = text.substring(0, cut).trim().trimEnd(',', '.', ' ')
+        }
+        return VoiceParse(text, word != null, null)
+    }
+
+    private fun runVoiceCommand(command: String, text: String) {
+        when (command) {
+            "cancel" -> { haptic(); ui.toast("Ditado descartado.") }
+            "stop" -> if (running()) interrupt() else ui.toast("Nada em execução.")
+            "new", "new-noproject" -> {
+                startNewChat(if (command == "new-noproject") "" else threadCwd.ifEmpty { newCwd })
+                if (text.isNotBlank() && ::composer.isInitialized) { composer.setText(text); sentByVoice = "new"; submit() }
+            }
+        }
+    }
+
+    // ───────────────────────── Live voice ─────────────────────────
+    // Tap the mic: live dictation inside the app (words appear as you speak).
+    // Hold the mic: push-to-talk; releasing finishes and, by default, sends.
+    // Spoken commands: end with "enviar"; "cancelar"; "parar execução"; "nova conversa …"; "nova conversa sem projeto …".
+
+    private lateinit var listenBar: LinearLayout
+    private lateinit var listenDot: View
+    private lateinit var listenLabel: TextView
+    private var recognizer: android.speech.SpeechRecognizer? = null
+    private var dictationBase = ""
+    private var dictationHeard = ""
+    private var dictationHold = false
+    private var dictationFinishing = false
+    private var sentByVoice = ""
+
+    @android.annotation.SuppressLint("ClickableViewAccessibility")
+    private fun micButton(): View {
+        val button = ui.iconButton(R.drawable.ic_mic, "Voz: toque para ditar, segure para falar e enviar", C.TX2, bordered = false) {}
+        var downAt = 0L
+        var holdStarted = false
+        val holdStart = Runnable { holdStarted = true; haptic(HapticFeedbackConstants.LONG_PRESS); startVoice(hold = true) }
+        button.setOnTouchListener { v, e ->
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downAt = System.currentTimeMillis(); holdStarted = false
+                    v.animate().scaleX(1.25f).scaleY(1.25f).setDuration(120).start()
+                    if (!voiceActive()) clock.postDelayed(holdStart, 350)
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    clock.removeCallbacks(holdStart); v.animate().scaleX(1f).scaleY(1f).setDuration(120).start()
+                    if (holdStarted) { if (e.actionMasked == MotionEvent.ACTION_CANCEL) cancelVoice() else finishVoice() }
+                    else if (e.actionMasked == MotionEvent.ACTION_UP && System.currentTimeMillis() - downAt < 600) {
+                        haptic(); if (voiceActive()) finishVoice() else startVoice(hold = false)
+                    }
+                }
+            }
+            true
+        }
+        return button
+    }
+
+    private fun startLiveDictation(hold: Boolean) {
+        if (!::listenBar.isInitialized || tab != TAB_CHAT) return
+        if (transcribingThread != null || voice.recording) { ui.toast("Aguarde a gravação atual terminar."); return }
+        if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(android.Manifest.permission.RECORD_AUDIO), ASK_MIC_LIVE); return
+        }
+        if (!android.speech.SpeechRecognizer.isRecognitionAvailable(this)) { ui.toast("Reconhecimento de voz indisponível neste aparelho. Usando a gravação no servidor."); startRecording(); return }
+        stopSpeaking()
+        recognizer?.destroy()
+        dictationHold = hold; dictationFinishing = false; dictationHeard = ""
+        dictationBase = composer.text.toString().trim()
+        val r = android.speech.SpeechRecognizer.createSpeechRecognizer(this)
+        recognizer = r
+        r.setRecognitionListener(object : android.speech.RecognitionListener {
+            override fun onReadyForSpeech(params: Bundle?) {
+                listenLabel.text = if (dictationHold) "Ouvindo · solte para ${if (prefs.getBoolean("holdSends", true)) "enviar" else "parar"}" else "Ouvindo · fale à vontade"
+            }
+            override fun onBeginningOfSpeech() {}
+            override fun onRmsChanged(rmsdB: Float) { val level = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f); listenDot.scaleX = 1f + level; listenDot.scaleY = 1f + level }
+            override fun onBufferReceived(buffer: ByteArray?) {}
+            override fun onEndOfSpeech() { listenLabel.text = "Processando…" }
+            override fun onPartialResults(partial: Bundle?) {
+                val text = partial?.getStringArrayList(android.speech.SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
+                if (text.isNotBlank()) { dictationHeard = text; showDictation(text) }
+            }
+            override fun onResults(results: Bundle?) {
+                if (recognizer !== r) return
+                val text = results?.getStringArrayList(android.speech.SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty().ifBlank { dictationHeard }
+                endDictation(text)
+            }
+            override fun onError(error: Int) {
+                if (recognizer !== r) return
+                val heard = dictationHeard
+                if (heard.isNotBlank()) { endDictation(heard); return }
+                closeListenBar()
+                if (error != android.speech.SpeechRecognizer.ERROR_CLIENT) ui.toast(when (error) {
+                    android.speech.SpeechRecognizer.ERROR_NO_MATCH, android.speech.SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "Não ouvi nada. Tente de novo."
+                    android.speech.SpeechRecognizer.ERROR_NETWORK, android.speech.SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Sem conexão para o reconhecimento de voz."
+                    android.speech.SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Sem permissão de microfone."
+                    else -> "O reconhecimento de voz falhou (código $error)."
+                })
+            }
+            override fun onEvent(eventType: Int, params: Bundle?) {}
+        })
+        val intent = Intent(android.speech.RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE_MODEL, android.speech.RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE, "pt-BR")
+            putExtra(android.speech.RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            putExtra(android.speech.RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, if (hold) 10_000L else 2500L)
+            putExtra(android.speech.RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, if (hold) 10_000L else 2500L)
+            if (prefs.getBoolean("voiceOffline", false)) putExtra(android.speech.RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+        }
+        listenBar.visibility = View.VISIBLE; composerRow.visibility = View.GONE
+        listenLabel.text = "Preparando o microfone…"
+        window.decorView.keepScreenOn = true
+        runCatching { r.startListening(intent) }.onFailure { closeListenBar(); ui.toast("Não consegui iniciar o ditado: ${it.message}") }
+    }
+
+    private fun showDictation(text: String) {
+        val joined = listOf(dictationBase, text).filter { it.isNotBlank() }.joinToString(" ")
+        composer.setText(joined); composer.setSelection(composer.text.length)
+        listenLabel.text = "“${text.takeLast(60)}”"
+    }
+
+    private fun finishLiveDictation() {
+        val r = recognizer ?: return
+        dictationFinishing = true
+        listenLabel.text = "Finalizando…"
+        setFinishing(true)
+        runCatching { r.stopListening() }
+        // Some recognizers never deliver onResults after a manual stop: use what was heard.
+        clock.postDelayed({ if (recognizer === r && dictationFinishing) endDictation(dictationHeard) }, 2500)
+    }
+
+    private fun cancelLiveDictation() {
+        recognizer?.let { runCatching { it.cancel() } }
+        if (::composer.isInitialized) { composer.setText(dictationBase); composer.setSelection(composer.text.length) }
+        closeListenBar(); ui.toast("Ditado cancelado.")
+    }
+
+    private fun closeListenBar() {
+        recognizer?.destroy(); recognizer = null; dictationFinishing = false
+        setFinishing(false)
+        if (!::listenBar.isInitialized) return
+        listenBar.visibility = View.GONE; composerRow.visibility = View.VISIBLE
+        window.decorView.keepScreenOn = false
+    }
+
+    /** Applies the spoken text plus any voice command. */
+    private fun endDictation(raw: String) {
+        val hold = dictationHold
+        val base = dictationBase
+        closeListenBar()
+        if (!::composer.isInitialized || tab != TAB_CHAT) return
+        fun put(value: String) { composer.setText(listOf(base, value).filter { it.isNotBlank() }.joinToString(" ")); composer.setSelection(composer.text.length) }
+        if (raw.isBlank()) { put(""); return }
+        val parsed = parseVoice(raw)
+        if (parsed.command != null) { put(""); runVoiceCommand(parsed.command, parsed.text); return }
+        put(parsed.text)
+        if (parsed.send || (hold && prefs.getBoolean("holdSends", true)) || (!hold && prefs.getBoolean("voiceAutoSend", false))) {
+            if (composer.text.isNotBlank()) { sentByVoice = threadId.ifEmpty { "new" }; submit() }
+        } else composer.requestFocus()
+    }
+
+    // ── Reading answers aloud ──
+    private var tts: android.speech.tts.TextToSpeech? = null
+    private var ttsReady = false
+    private fun speak(markdown: String, forceAndroid: Boolean = false) {
+        val text = markdown.replace(Regex("```[\\s\\S]*?```"), " Há um bloco de código. ").replace(Regex("https?://\\S+"), " link ")
+            .replace(Regex("`([^`]*)`"), "$1").replace(Regex("\\[([^\\]]+)]\\([^)]*\\)"), "$1")
+            .replace(Regex("^[#>*\\-\\s]+", RegexOption.MULTILINE), "").replace("**", "").replace("*", "").trim()
+        if (text.isBlank()) return
+        if (!forceAndroid && useNaturalVoice()) { tts?.stop(); speakNatural(text) { speak(markdown, forceAndroid = true) }; return }
+        val go = {
+            tts?.stop()
+            text.chunked(3500).forEachIndexed { i, part -> tts?.speak(part, if (i == 0) android.speech.tts.TextToSpeech.QUEUE_FLUSH else android.speech.tts.TextToSpeech.QUEUE_ADD, null, "answer-$i") }
+        }
+        if (tts != null && ttsReady) { go(); return }
+        tts = android.speech.tts.TextToSpeech(this) { status ->
+            ttsReady = status == android.speech.tts.TextToSpeech.SUCCESS
+            if (ttsReady) { tts?.language = Locale("pt", "BR"); tts?.setSpeechRate(1.1f); go() } else ui.toast("Leitura em voz alta indisponível.")
+        }
+    }
+    private fun stopSpeaking() { tts?.stop(); stopNatural() }
+    private fun speaking() = tts?.isSpeaking == true || naturalPlaying
+
+    // ── Natural voice (Piper on the server), chunked so playback starts in about a second ──
+    private var naturalPlayer: android.media.MediaPlayer? = null
+    private var naturalQueue: MutableList<String> = mutableListOf()
+    private var naturalSession = 0
+    private var naturalPlaying = false
+
+    private fun useNaturalVoice() = prefs.getString("ttsEngine", "natural") == "natural"
+
+    /** Splits text into sentence groups of up to ~350 characters. */
+    private fun speechChunks(text: String): List<String> {
+        val sentences = Regex("(?<=[.!?…:;])\\s+|\\n+").split(text).map { it.trim() }.filter { it.isNotEmpty() }
+        val out = mutableListOf<String>(); val current = StringBuilder()
+        for (s in sentences) {
+            // Short first part so playback starts fast; bigger parts afterwards.
+            val limit = if (out.isEmpty()) 140 else 350
+            if (current.isNotEmpty() && current.length + s.length > limit) { out += current.toString(); current.setLength(0) }
+            if (s.length > 350) { s.chunked(350).forEach { out += it } } else { if (current.isNotEmpty()) current.append(' '); current.append(s) }
+        }
+        if (current.isNotEmpty()) out += current.toString()
+        return out
+    }
+
+    private fun speakNatural(text: String, onFail: () -> Unit) {
+        stopNatural()
+        val session = ++naturalSession
+        naturalQueue = speechChunks(text).take(60).toMutableList()
+        naturalPlaying = true
+        val files = HashMap<Int, java.io.File>()
+        val total = naturalQueue.size
+        var lastError = ""
+        fun fetch(index: Int, then: (java.io.File?) -> Unit) {
+            if (index >= total) { then(null); return }
+            files[index]?.let { then(it); return }
+            val chunk = naturalQueue[index]
+            worker.execute {
+                val file = runCatching {
+                    val bytes = api.bytes("/api/tts?text=${enc(chunk)}")
+                    java.io.File(cacheDir, "tts-$session-$index.ogg").apply { writeBytes(bytes) }
+                }.onFailure { lastError = it.message ?: "falha de conexão" }.getOrNull()
+                runOnUiThread { if (session == naturalSession) { if (file != null) files[index] = file; then(file) } else file?.delete() }
+            }
+        }
+        fun play(index: Int) {
+            if (session != naturalSession) return
+            if (index >= total) { naturalPlaying = false; return }
+            fetch(index) { file ->
+                if (session != naturalSession) return@fetch
+                if (file == null) { naturalPlaying = false; if (index == 0) { ui.toast("Voz natural indisponível ($lastError). Usando a voz do Android."); onFail() } else ui.toast("A voz natural parou no meio. Tente de novo."); return@fetch }
+                fetch(index + 1) {} // prefetch the next part while this one plays
+                val player = android.media.MediaPlayer()
+                naturalPlayer = player
+                runCatching {
+                    player.setAudioAttributes(android.media.AudioAttributes.Builder().setUsage(android.media.AudioAttributes.USAGE_MEDIA).setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH).build())
+                    player.setDataSource(file.absolutePath)
+                    player.setOnCompletionListener { it.release(); file.delete(); if (naturalPlayer === it) naturalPlayer = null; play(index + 1) }
+                    player.setOnErrorListener { p, what, extra -> p.release(); naturalPlaying = false; ui.toast("O celular não tocou o áudio (erro $what/$extra)."); true }
+                    player.prepare(); player.start()
+                }.onFailure { player.release(); naturalPlaying = false; if (index == 0) { ui.toast("O celular não abriu o áudio da voz natural (${it.message}). Usando a voz do Android."); onFail() } }
+            }
+        }
+        play(0)
+    }
+
+    private fun stopNatural() {
+        naturalSession++
+        naturalPlaying = false
+        naturalPlayer?.let { runCatching { it.stop() }; it.release() }
+        naturalPlayer = null
+    }
+
+    // ── Meaning-based search results (rendered under a list of conversations) ──
+    private fun semanticResults(container: LinearLayout, query: String, onOpen: () -> Unit = {}) {
+        container.removeAllViews()
+        if (query.trim().length < 3) return
+        container.addView(ui.caption("Pelo significado"), ui.lp(top = 6, bottom = 6))
+        val loading = ui.text("Buscando…", 12f, C.TX3); container.addView(loading)
+        request({ api.call("/api/local-tools/search?q=${enc(query.trim())}&limit=6").optJSONArray("results").objects() }, onError = { loading.text = it }, scoped = false) { results ->
+            container.removeView(loading)
+            if (results.isEmpty()) { container.addView(ui.text("Nada parecido nas conversas indexadas.", 12f, C.TX3)); return@request }
+            results.forEach { r ->
+                val row = ui.column().apply { setPadding(dp(10), dp(8), dp(10), dp(8)); background = ui.shape(0xff151926.toInt(), 12, 1, 0xff2a3150.toInt()) }
+                row.addView(ui.text(r.str("title").ifBlank { "Conversa" }, 13.5f, C.TX, bold = true).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END })
+                row.addView(ui.text(r.str("snippet"), 11.5f, C.TX2).apply { maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END }, ui.lp(top = 2))
+                row.setOnClickListener { onOpen(); val id = r.str("threadId"); if (id != threadId) openThread(id, r.str("title").ifBlank { "Conversa" }) else show(TAB_CHAT) }
+                container.addView(row, ui.lp(bottom = 6))
+            }
+        }
+    }
+
+
+
+    // ── Conversation navigation ──
+    private fun startNewChat(cwd: String) {
+        threadId = ""; threadTitle = "Nova conversa"; threadCwd = cwd; newCwd = cwd; newDraftId = java.util.UUID.randomUUID().toString(); contextSnapshot = null; accessMode = ""
+        older = emptyList(); latest = emptyList(); queue = emptyList(); next = ""; rendered = ""
+        turnViews.clear(); daySeparators.clear(); clearLiveBubble(); pendingBubble = null
+        saveThread(); show(TAB_CHAT)
+        if (::composer.isInitialized) composer.requestFocus()
+        ui.toast(if (cwd.isEmpty()) "Nova conversa sem projeto." else "Nova conversa em ${projectFor(cwd).ifEmpty { cwd.substringAfterLast('/') }}.")
+    }
+
+    /** Bottom sheet to jump between recent conversations without leaving the chat. */
+    private fun conversationSwitcher() {
+        ui.sheet("Conversas") { body, dialog ->
+            val here = threadCwd.ifEmpty { newCwd }
+            val quick = ui.row()
+            quick.addView(ui.action(if (here.isEmpty()) "+ Nova" else "+ Nova aqui", primary = true) { dialog.dismiss(); startNewChat(here) }, ui.lp(0, dp(44), 1f, end = 6))
+            quick.addView(ui.action("+ Sem projeto") { dialog.dismiss(); startNewChat("") }, ui.lp(0, dp(44), 1f, end = 6))
+            quick.addView(ui.action("Outra…") { dialog.dismiss(); newConversationSheet() }, ui.lp(0, dp(44), 1f))
+            body.addView(quick, ui.lp(bottom = 10))
+            val search = ui.field("Buscar conversas…")
+            body.addView(search, ui.lp(bottom = 8))
+            val list = ui.column()
+            body.addView(list)
+            var all: List<JSONObject> = projectsCache?.second.orEmpty().sortedByDescending { it.optDouble("updatedAt", 0.0) }
+            fun draw() {
+                list.removeAllViews()
+                val q = search.text.toString().trim().lowercase()
+                val rows = all.filter { q.isEmpty() || (it.str("name") + " " + it.str("preview")).lowercase().contains(q) }.take(30)
+                if (rows.isEmpty()) list.addView(ui.text(if (all.isEmpty()) "Carregando…" else "Nada encontrado.", 13f, C.TX3), ui.lp(top = 6))
+                rows.forEach { t ->
+                    val id = t.str("id"); val title = t.str("name").ifBlank { t.str("preview") }.ifBlank { "Conversa sem título" }
+                    val row = ui.row().apply { setPadding(dp(10), dp(10), dp(10), dp(10)); if (id == threadId) background = ui.shape(0xff161a26.toInt(), 12, 1, 0xff33406a.toInt()) }
+                    val active = t.optJSONObject("status")?.str("type") == "active"
+                    row.addView(ui.dot(if (active) C.LAV else if (id == threadId) C.GREEN else 0xff3a3f4a.toInt(), 7).also { if (active) pulse(it) }, ui.lp(dp(7), dp(7), end = 10))
+                    val texts = ui.column()
+                    texts.addView(ui.text(title, 14f).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END })
+                    val updated = t.optDouble("updatedAt", 0.0)
+                    texts.addView(ui.text(listOf(projectFor(t.str("cwd")).ifEmpty { "Sem projeto" }, if (updated > 0) ago((updated * 1000).toLong()) else "").filter { it.isNotBlank() }.joinToString(" · "), 11f, C.TX3).apply { maxLines = 1 })
+                    t.optJSONObject("localSummary")?.str("summary")?.takeIf { it.isNotBlank() }?.let { summary ->
+                        texts.addView(ui.text(summary, 11.5f, C.TX2).apply { maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END }, ui.lp(top = 2))
+                    }
+                    row.addView(texts, ui.lp(0, WRAP, 1f))
+                    row.setOnClickListener { dialog.dismiss(); if (id != threadId) openThread(id, title, t.str("cwd"), t.str("accountId")) }
+                    list.addView(row)
+                }
+            }
+            val semanticBox = ui.column()
+            body.addView(semanticBox)
+            val semantic = Runnable { if (dialog.isShowing) semanticResults(semanticBox, search.text.toString()) { dialog.dismiss() } }
+            search.addTextChangedListener(object : android.text.TextWatcher {
+                override fun afterTextChanged(e: android.text.Editable?) { draw(); clock.removeCallbacks(semantic); if (search.text.trim().length >= 3) clock.postDelayed(semantic, 700) else semanticBox.removeAllViews() }
+                override fun beforeTextChanged(a: CharSequence?, b: Int, c: Int, d: Int) {}
+                override fun onTextChanged(a: CharSequence?, b: Int, c: Int, d: Int) {}
+            })
+            draw()
+            request({ api.call("/api/threads?archived=false&search=").optJSONArray("threads").objects() }, onError = {}, scoped = false) { threads ->
+                all = threads.sortedByDescending { it.optDouble("updatedAt", 0.0) }
+                if (dialog.isShowing) draw()
+            }
+        }
+    }
+
     private fun voiceMenu() {
         if (transcribingThread != null) { ui.toast("Aguarde a transcrição terminar."); return }
         ui.sheet("Mensagem por voz") { body, dialog ->
@@ -1168,7 +2204,29 @@ class MainActivity : Activity() {
             if (saved.isFile && saved.parentFile == cacheDir) menuOption(body, "Retomar áudio pendente", "Tentar novamente a transcrição da gravação preservada") {
                 dialog.dismiss(); transcribeRecording(saved, prefs.getBoolean("pendingVoiceSend", false), prefs.getString("pendingVoiceThread", "").orEmpty(), prefs.getString("pendingVoiceDraft", "").orEmpty())
             }
-            menuOption(body, "Ditado do celular", "Usa o serviço de voz configurado no Android; pode usar internet") { dialog.dismiss(); startPhoneDictation() }
+            body.addView(ui.text("Toque no microfone para gravar · segure para falar e soltar.\nComandos: termine com “enviar”; diga “cancelar”, “parar execução”, “nova conversa …” ou “nova conversa sem projeto …”.", 12f, C.TX2), ui.lp(bottom = 10))
+            val google = useGoogleVoice()
+            menuOption(body, "Motor de voz: ${if (google) "Google (instantâneo)" else "Servidor Whisper (preciso)"}", if (google) "Rápido, mas erra mais e para nas pausas · toque para usar o servidor" else "Sem limite de pausas; texto rápido enquanto fala e versão precisa logo depois · toque para usar o Google") {
+                prefs.edit().putString("voiceEngine", if (google) "server" else "google").apply(); dialog.dismiss(); voiceMenu()
+            }
+            menuOption(body, "Gravar agora", "Toque em Concluir quando terminar de falar") { dialog.dismiss(); startVoice(hold = false) }
+            menuOption(body, "Gravar ata de reunião", "Grava a reunião (até 2 h) e o assistente local escreve a ata") { dialog.dismiss(); minutesRecorder() }
+            fun toggle(key: String, def: Boolean, title: String, on: String, off: String) = menuOption(body, "$title: ${if (prefs.getBoolean(key, def)) "ligado" else "desligado"}", if (prefs.getBoolean(key, def)) on else off) {
+                prefs.edit().putBoolean(key, !prefs.getBoolean(key, def)).apply(); dialog.dismiss(); voiceMenu()
+            }
+            toggle("holdSends", true, "Soltar envia", "Ao segurar e soltar o microfone, a mensagem vai direto", "Ao soltar, o texto fica no campo para revisar")
+            toggle("voiceAutoSend", false, "Ditado envia sozinho", "No ditado por toque, envia ao terminar de falar", "No ditado por toque, o texto fica para revisar")
+            if (!useGoogleVoice()) {
+                toggle("voicePreview", true, "Texto instantâneo enquanto fala", "Mostra as palavras na hora (reconhecimento do celular); o Whisper corrige ao terminar", "Mostra só o texto do Whisper, por trechos")
+                toggle("voiceRefine", true, "Refinar com o modelo preciso", "Depois do texto rápido, troca pela transcrição do large-v3-turbo", "Usa só o texto rápido")
+                toggle("waitRefine", true, "Esperar o refinamento para enviar", "Envio automático aguarda o texto preciso (alguns segundos)", "Envio automático usa o texto rápido")
+            }
+            menuOption(body, "Voz das respostas: ${if (useNaturalVoice()) "Natural (servidor)" else "Android"}", if (useNaturalVoice()) "Voz Piper gerada na sua VPS · toque para usar a do Android" else "Voz de leitura do sistema · toque para usar a natural") {
+                prefs.edit().putString("ttsEngine", if (useNaturalVoice()) "android" else "natural").apply(); dialog.dismiss(); voiceMenu()
+            }
+            toggle("voiceReadAnswers", false, "Ler respostas em voz alta", "Lê a resposta quando a mensagem foi enviada por voz", "Use “Ouvir” em cada resposta")
+            toggle("voiceOffline", false, "Preferir reconhecimento offline", "Usa o modelo do aparelho quando disponível (mais privado)", "Usa o serviço padrão do Android")
+            menuOption(body, "Ditado do celular (janela do Android)", "Usa a tela de voz do sistema") { dialog.dismiss(); startPhoneDictation() }
             menuOption(body, "Gravar e transcrever no servidor", "Grave até 3 minutos; o texto será processado na VPS") { dialog.dismiss(); startRecording() }
         }
     }
@@ -1272,6 +2330,11 @@ class MainActivity : Activity() {
             else { prefs.edit().putBoolean("notifications", false).apply(); ui.toast("Sem permissão de notificações. Libere em Configurações › Apps › Codex Harness.") }
             return
         }
+        if (requestCode == ASK_MIC_LIVE) {
+            if (grantResults.firstOrNull() == android.content.pm.PackageManager.PERMISSION_GRANTED) startVoice(hold = false)
+            else ui.toast("Sem acesso ao microfone. Libere em Configurações › Apps › Codex Harness.")
+            return
+        }
         if (requestCode == ASK_MIC) {
             if (grantResults.firstOrNull() == android.content.pm.PackageManager.PERMISSION_GRANTED) startRecording()
             else ui.toast("Sem acesso ao microfone. Libere em Configurações › Apps › Codex Harness.")
@@ -1283,6 +2346,7 @@ class MainActivity : Activity() {
     private fun attachMenu() {
         ui.sheet("Adicionar à mensagem") { body, dialog ->
             body.addView(ui.text("Escolha até 8 fotos ou arquivos, com 24 MB no total.", 12.5f, C.TX2), ui.lp(bottom = 12))
+            menuOption(body, "✦ Gerar imagem (IA local)", "Rascunho de ícone ou ilustração; depois toque em Anexar à mensagem") { dialog.dismiss(); generateImageSheet() }
             fun choose(images: Boolean) {
                 dialog.dismiss()
                 val intent = if (images) Intent(Intent.ACTION_GET_CONTENT).setType("image/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
@@ -1359,6 +2423,7 @@ class MainActivity : Activity() {
     }
 
     private fun drawAttachments() {
+        refreshSendState()
         if (!::attachmentStrip.isInitialized) return
         attachmentStrip.removeAllViews()
         for (file in attachments.toList()) {
@@ -1426,14 +2491,36 @@ class MainActivity : Activity() {
                 body.addView(ui.action("+ Criar projeto") { dialog.dismiss(); createProjectSheet() }, ui.lp(MATCH, dp(44), top = 8))
                 body.addView(ui.caption("Conta"), ui.lp(top = 16, bottom = 8))
                 val accountBox = ui.column()
+                val modelPreview = ui.text("", 13f, C.TX2)
+                fun refreshModelPreview() {
+                    val id = accountId
+                    modelPreview.text = "Consultando modelo…"
+                    request({ api.call("/api/accounts/${enc(id)}/models") }, onError = {
+                        if (dialog.isShowing && accountId == id) modelPreview.text = "Modelo inicial não confirmado pelo servidor."
+                    }) { catalog ->
+                        modelCatalogs[id] = catalog.optJSONArray("models").objects()
+                        if (dialog.isShowing && accountId == id) {
+                            val name = modelName(id, model)
+                            modelPreview.text = if (name.isBlank()) "Modelo inicial a confirmar no primeiro envio." else "Modelo inicial · $name"
+                        }
+                    }
+                }
                 fun drawAccounts() {
                     accountBox.removeAllViews()
                     accountBox.addView(ui.flow(accounts.filter { it.optBoolean("enabled") && it.optBoolean("available") }.map { acc ->
-                        ui.choice(acc.str("label"), acc.str("id") == accountId) { accountId = acc.str("id"); model = ""; effort = ""; saveSelection(); drawAccounts() }
+                        ui.choice(acc.str("label"), acc.str("id") == accountId) {
+                            if (accountId != acc.str("id")) {
+                                accountId = acc.str("id"); model = ""; effort = ""; saveSelection()
+                                drawAccounts()
+                                refreshModelPreview()
+                            }
+                        }
                     }))
                 }
                 drawAccounts()
                 body.addView(accountBox)
+                body.addView(modelPreview, ui.lp(top = 8))
+                refreshModelPreview()
                 body.addView(ui.action("Começar conversa", primary = true) {
                     dialog.dismiss()
                     threadId = ""; threadTitle = "Nova conversa"; threadCwd = cwd; newCwd = cwd; newDraftId = java.util.UUID.randomUUID().toString(); contextSnapshot = null; accessMode = ""
@@ -1535,23 +2622,145 @@ class MainActivity : Activity() {
         dialog.show()
     }
 
+    // ───────────────────────── Image kit (local tools) ─────────────────────────
+
+    /** Action bar over an image viewer: local tools, plus save/attach/share for generated results. */
+    private fun imageToolbar(frame: FrameLayout, dialog: Dialog, name: String, load: () -> ByteArray, result: Boolean = false) {
+        val row = ui.row().apply { setPadding(dp(10), dp(8), dp(10), dp(8)) }
+        fun pill(label: String, action: () -> Unit) = row.addView(ui.pill(label, C.TX, 0xcc151922.toInt(), C.LINE2).apply {
+            textSize = 13f; setPadding(dp(14), dp(9), dp(14), dp(9)); setOnClickListener { haptic(); action() }
+        }, ui.lp(WRAP, WRAP, end = 8))
+        if (result) {
+            pill("＋ Anexar à mensagem") { attachGenerated(name, load); dialog.dismiss() }
+            pill("⤓ Salvar na galeria") { saveToGallery(name, load) { ui.toast("Salva em Imagens › Codex Harness.") } }
+            pill("↗ Compartilhar") { saveToGallery(name, load) { uri -> startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("image/png").putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), "Compartilhar imagem")) } }
+        }
+        pill("✂ Remover fundo") { runImageTool("remove-bg", name, load) }
+        pill("⤢ Ampliar 4×") { runImageTool("upscale", name, load) }
+        pill("Aa Ler texto") { runImageTool("ocr", name, load) }
+        if (!result) pill("✂ Recorte fino") { runImageTool("remove-bg", name, load, quality = "fine") }
+        frame.addView(HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(row) },
+            FrameLayout.LayoutParams(MATCH, WRAP, Gravity.BOTTOM).apply { bottomMargin = dp(52) })
+    }
+
+    private fun runImageTool(op: String, name: String, load: () -> ByteArray, quality: String = "fast") {
+        val title = mapOf("remove-bg" to "Removendo o fundo", "upscale" to "Ampliando 4×", "ocr" to "Lendo o texto")[op] ?: "Processando"
+        val box = ui.column().apply { setPadding(dp(24), dp(18), dp(24), dp(8)) }
+        val label = ui.text("$title…", 15f, C.TX, bold = true)
+        val note = ui.text(if (op == "upscale") "Pode levar de segundos a 1–2 min, conforme o tamanho." else "Rodando na sua VPS, sem gastar créditos.", 12f, C.TX2)
+        val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { isIndeterminate = true; max = 100 }
+        box.addView(label); box.addView(note, ui.lp(top = 6)); box.addView(bar, ui.lp(MATCH, WRAP, top = 14))
+        var cancelled = false
+        val waiting = AlertDialog.Builder(this).setView(box).setNegativeButton("Fechar") { _, _ -> cancelled = true }.setCancelable(false).show()
+        worker.execute {
+            val outcome = runCatching {
+                val bytes = load()
+                if (bytes.size > 18 * 1024 * 1024) error("A imagem passa de 18 MB.")
+                val started = api.call("/api/local-tools/image", obj("op" to op, "quality" to quality, "name" to name, "data" to android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)))
+                val id = started.str("id")
+                var job = started
+                val deadline = System.currentTimeMillis() + 11 * 60_000
+                while (job.str("status") in setOf("queued", "running") && !cancelled && System.currentTimeMillis() < deadline) {
+                    Thread.sleep(700)
+                    job = api.call("/api/local-tools/image/${enc(id)}")
+                    val p = (job.optDouble("progress", 0.0) * 100).toInt()
+                    val status = job.str("status")
+                    runOnUiThread {
+                        if (status == "queued") label.text = "Na fila…"
+                        else { label.text = if (p in 1..99) "$title… $p%" else "$title…"; if (p > 0) { bar.isIndeterminate = false; bar.progress = p } }
+                    }
+                }
+                job
+            }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                runCatching { waiting.dismiss() }
+                if (cancelled) return@runOnUiThread
+                outcome.onFailure { ui.toast(it.message ?: "Falha no kit de imagem.") }
+                outcome.onSuccess { job ->
+                    when (job.str("status")) {
+                        "completed" -> {
+                            haptic()
+                            val r = job.optJSONObject("result") ?: JSONObject()
+                            if (op == "ocr") ocrSheet(r.str("text"))
+                            else showApiImage(r.str("apiPath"), "${if (op == "upscale") "Ampliada 4×" else "Sem fundo"} · ${r.optInt("width")}×${r.optInt("height")} px", result = true)
+                        }
+                        "failed" -> AlertDialog.Builder(this).setTitle("Não deu certo").setMessage(job.str("error")).setPositiveButton("OK", null).show()
+                        else -> ui.toast("Ainda processando. Tente abrir de novo em instantes.")
+                    }
+                }
+            }
+        }
+    }
+
+    private fun ocrSheet(text: String) {
+        ui.sheet("Texto da imagem") { body, dialog ->
+            if (text.isBlank()) { body.addView(ui.text("Não encontrei texto nesta imagem.", 13.5f, C.TX2)); return@sheet }
+            body.addView(ui.text(text, 13.5f, C.TX).apply { setTextIsSelectable(true); background = ui.shape(C.CARD, 12, 1, C.LINE); setPadding(dp(12), dp(10), dp(12), dp(10)) })
+            val row = ui.row()
+            row.addView(ui.action("Copiar") { copyText(text) }, ui.lp(0, dp(44), 1f, end = 8))
+            row.addView(ui.action("Colocar na mensagem", primary = true) {
+                dialog.dismiss()
+                if (::composer.isInitialized && tab == TAB_CHAT) { composer.append(if (composer.text.isBlank()) text else "\n$text"); composer.requestFocus() }
+                else { copyText(text); ui.toast("Abra uma conversa: o texto foi copiado.") }
+            }, ui.lp(0, dp(44), 1f))
+            body.addView(row, ui.lp(top = 12))
+        }
+    }
+
+    private fun attachGenerated(name: String, load: () -> ByteArray) {
+        worker.execute {
+            val outcome = runCatching { load() }
+            runOnUiThread {
+                outcome.onFailure { ui.toast("Não consegui baixar a imagem: ${it.message}") }
+                outcome.onSuccess { bytes ->
+                    if (attachments.size >= 8) { ui.toast("Limite de 8 anexos por mensagem."); return@onSuccess }
+                    attachments += Attachment(name.substringBeforeLast('.') + ".png", "image/png", android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP), true, bytes.size.toLong())
+                    if (tab == TAB_CHAT && ::attachmentStrip.isInitialized) drawAttachments()
+                    ui.toast("Imagem anexada à próxima mensagem.")
+                }
+            }
+        }
+    }
+
+    private fun saveToGallery(name: String, load: () -> ByteArray, done: (Uri) -> Unit) {
+        worker.execute {
+            val outcome = runCatching {
+                val bytes = load()
+                val values = android.content.ContentValues().apply {
+                    put(android.provider.MediaStore.Images.Media.DISPLAY_NAME, name.substringBeforeLast('.') + ".png")
+                    put(android.provider.MediaStore.Images.Media.MIME_TYPE, "image/png")
+                    if (Build.VERSION.SDK_INT >= 29) put(android.provider.MediaStore.Images.Media.RELATIVE_PATH, "Pictures/Codex Harness")
+                }
+                val uri = contentResolver.insert(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: error("A galeria recusou o arquivo.")
+                contentResolver.openOutputStream(uri)?.use { it.write(bytes) } ?: error("Não consegui gravar.")
+                uri
+            }
+            runOnUiThread { outcome.onSuccess(done).onFailure { ui.toast("Não consegui salvar: ${it.message}") } }
+        }
+    }
+
     private fun showImage(path: String, caption: String) = showApiImage(localUrl(path), caption)
 
     /** Full-screen image with pinch zoom and double tap; one tap toggles the caption. */
-    private fun showApiImage(apiPath: String, caption: String, bitmap: Bitmap? = null) = fullscreen { frame, _ ->
+    private fun showApiImage(apiPath: String, caption: String, bitmap: Bitmap? = null, result: Boolean = false) = fullscreen { frame, dialog ->
         lateinit var label: TextView
         val image = ZoomImageView(this) { label.visibility = if (label.visibility == View.VISIBLE) View.GONE else View.VISIBLE }.apply { contentDescription = caption }
         frame.addView(image, FrameLayout.LayoutParams(MATCH, MATCH))
         label = ui.text(caption.ifBlank { "Toque duas vezes para ampliar" }, 13f, C.TX2).apply { setPadding(dp(16), dp(12), dp(16), dp(24)); setBackgroundColor(0x99000000.toInt()) }
         frame.addView(label, FrameLayout.LayoutParams(MATCH, WRAP, Gravity.BOTTOM))
         if (bitmap != null) image.setImageBitmap(bitmap) else loadApiImage(apiPath, image)
+        if (apiPath.isNotBlank()) {
+            val name = Uri.decode(apiPath.substringAfterLast('/').substringBefore('?')).substringAfterLast('/').substringAfterLast("path=").ifBlank { "imagem.png" }
+            imageToolbar(frame, dialog, name, { api.bytes(apiPath) }, result)
+        }
     }
 
     /**
      * In-app file viewer: images (zoom), PDF (pages rendered natively), text and code; anything else
      * shows its details. Bytes come from the composer (not sent yet) or from the server.
      */
-    private fun previewFile(name: String, mime: String, load: () -> ByteArray) = fullscreen { frame, _ ->
+    private fun previewFile(name: String, mime: String, load: () -> ByteArray) = fullscreen { frame, dialog ->
         val column = ui.column()
         val head = ui.column().apply { setPadding(dp(16), dp(14), dp(60), dp(10)) }
         head.addView(ui.text(name, 15f, bold = true).apply { maxLines = 2 })
@@ -1562,6 +2771,7 @@ class MainActivity : Activity() {
         column.addView(area, ui.lp(MATCH, 0, 1f))
         area.addView(ProgressBar(this), FrameLayout.LayoutParams(WRAP, WRAP, Gravity.CENTER))
         frame.addView(column, FrameLayout.LayoutParams(MATCH, MATCH))
+        if (mime.startsWith("image/")) imageToolbar(frame, dialog, name, load)
         val lower = name.lowercase()
         val isText = mime.startsWith("text/") || mime in setOf("application/json", "application/xml", "application/javascript", "application/x-sh") ||
             Regex("\\.(txt|md|json|csv|log|kt|kts|java|js|mjs|ts|tsx|jsx|py|sh|yml|yaml|xml|html|css|sql|gradle|env|ini|toml)$").containsMatchIn(lower)
@@ -1687,10 +2897,31 @@ class MainActivity : Activity() {
         tools.addView(ui.segmented(listOf("Recentes", "Arquivadas"), if (archived) 1 else 0) { archived = it == 1; show(TAB_PROJECTS) }, ui.lp(top = 10))
         root.addView(tools)
         val list = ui.column().apply { setPadding(dp(14), dp(4), dp(14), dp(20)) }
-        root.addView(ScrollView(this).apply { addView(list) }, ui.lp(MATCH, 0, 1f))
-        list.addView(ui.text("Carregando…", 13.5f, C.TX3))
-        request({ api.call("/api/threads?archived=$archived&search=${enc(query)}").optJSONArray("threads").objects() to api.call("/api/projects").optJSONArray("projects").objects() },
-            onError = { list.removeAllViews(); list.addView(ui.text(it, 13.5f, C.RED)) }) { (threads, folders) ->
+        val semanticBox = ui.column().apply { setPadding(dp(14), 0, dp(14), 0) }
+        root.addView(ScrollView(this).apply { addView(ui.column().apply { addView(semanticBox); addView(list) }) }, ui.lp(MATCH, 0, 1f))
+        if (query.isNotBlank()) semanticResults(semanticBox, query)
+        val cacheKey = "$archived|$query"
+        val cached = projectsCache?.takeIf { it.first == cacheKey }
+        if (cached != null) renderProjects(list, cached.second, cached.third) // instant; refreshed below
+        else list.addView(ui.text("Carregando…", 13.5f, C.TX3))
+        request({
+            // Both lists in parallel.
+            val folders = java.util.concurrent.CompletableFuture.supplyAsync { api.call("/api/projects").optJSONArray("projects").objects() }
+            val threads = api.call("/api/threads?archived=$archived&search=${enc(query)}").optJSONArray("threads").objects()
+            threads to folders.get()
+        }, onError = { if (cached == null) { list.removeAllViews(); list.addView(ui.text(it, 13.5f, C.RED)) } }) { (threads, folders) ->
+            val signature = threads.toString() + folders.toString()
+            if (cached != null && signature == projectsSignature) return@request
+            projectsCache = Triple(cacheKey, threads, folders); projectsSignature = signature
+            renderProjects(list, threads, folders)
+        }
+    }
+
+    private var projectsCache: Triple<String, List<JSONObject>, List<JSONObject>>? = null
+    private var projectsSignature = ""
+
+    private fun renderProjects(list: LinearLayout, threads: List<JSONObject>, folders: List<JSONObject>) {
+        run {
             projects = folders
             rememberTitles(threads.associate { it.str("id") to (it.str("name").ifBlank { it.str("preview") }) }.filterValues { it.isNotBlank() })
             list.removeAllViews()
@@ -1754,25 +2985,338 @@ class MainActivity : Activity() {
         val title = t.str("name").ifBlank { t.str("preview") }.ifBlank { "Conversa sem título" }
         val box = ui.row().apply { setPadding(dp(14), dp(10), dp(12), dp(10)) }
         val active = t.optJSONObject("status")?.str("type") == "active"
-        box.addView(ui.dot(if (active) C.LAV else if (highlight) C.GREEN else 0xff3a3f4a.toInt(), 7), ui.lp(dp(7), dp(7), end = 10))
+        box.addView(ui.dot(if (active) C.LAV else if (highlight) C.GREEN else 0xff3a3f4a.toInt(), 7).also { if (active) pulse(it) }, ui.lp(dp(7), dp(7), end = 10))
         val texts = ui.column()
         texts.addView(ui.text(title, 13.5f, if (highlight) C.TX else C.TX).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END })
         val updated = t.optDouble("updatedAt", 0.0)
         val acc = account(t.str("accountId"))?.str("label") ?: t.str("model")
-        texts.addView(ui.text(listOf(if (active) "respondendo" else "", if (updated > 0) ago((updated * 1000).toLong()) else "", acc).filter { it.isNotBlank() }.joinToString(" · "), 11f, C.TX3).apply { maxLines = 1 }, ui.lp(top = 1))
+        val tags = t.optJSONObject("localSummary")?.optJSONArray("tags").strings().joinToString(" ") { "#$it" }
+        texts.addView(ui.text(listOf(if (active) "respondendo" else "", if (updated > 0) ago((updated * 1000).toLong()) else "", acc, tags).filter { it.isNotBlank() }.joinToString(" · "), 11f, C.TX3).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END }, ui.lp(top = 1))
         box.addView(texts, ui.lp(0, WRAP, 1f))
         box.setOnClickListener { openThread(t.str("id"), title, t.str("cwd"), t.str("accountId")) }
         box.setOnLongClickListener {
+            haptic(HapticFeedbackConstants.LONG_PRESS)
             val id = t.str("id")
             ui.sheet(title) { body, dialog ->
                 menuOption(body, "Abrir", "Continuar esta conversa") { dialog.dismiss(); openThread(id, title, t.str("cwd"), t.str("accountId")) }
                 menuOption(body, if (isPinned(t)) "Desafixar" else "Fixar", if (isPinned(t)) "Tirar da seção Fixadas" else "Manter no topo, na seção Fixadas") { dialog.dismiss(); setPinned(id, !isPinned(t)) }
+                menuOption(body, "Resumo", "Ver ou gerar o resumo com o assistente local") { dialog.dismiss(); summarySheet(id, title) }
                 menuOption(body, "Renomear", "Alterar o título") { dialog.dismiss(); renameThread(id, title) { show(TAB_PROJECTS) } }
                 menuOption(body, if (archived) "Desarquivar" else "Arquivar", if (archived) "Voltar para as recentes" else "Retirar das recentes") { dialog.dismiss(); request({ api.call("/api/threads/${enc(id)}/${if (archived) "unarchive" else "archive"}", JSONObject()) }) { show(TAB_PROJECTS) } }
                 menuOption(body, "Excluir", "Apagar a conversa de vez") { dialog.dismiss(); deleteThread(id, title) }
             }; true
         }
         return box
+    }
+
+    private fun generateImageSheet(initial: String = "") {
+        ui.sheet("Gerar imagem (experimental)") { body, dialog ->
+            body.addView(ui.text("Roda na sua VPS (SD-Turbo): bom para rascunhos de ícones, ilustrações e ideias. Descreva em português; o assistente local prepara o pedido. Leva cerca de 30 s a 1 min.", 12f, C.TX2), ui.lp(bottom = 10))
+            val field = ui.field("Ex.: ícone minimalista de foguete roxo, fundo branco", multi = true).apply { setText(initial); minLines = 2 }
+            body.addView(field)
+            var size = 512
+            val sizes = ui.column()
+            fun drawSizes() { sizes.removeAllViews(); sizes.addView(ui.flow(listOf(384 to "Rápido 384", 512 to "Padrão 512", 640 to "Maior 640").map { (v, l) -> ui.choice(l, size == v) { size = v; drawSizes() } })) }
+            drawSizes()
+            body.addView(sizes, ui.lp(top = 10))
+            body.addView(ui.action("✦  Gerar", primary = true) {
+                val prompt = field.text.toString().trim()
+                if (prompt.isEmpty()) { ui.toast("Descreva a imagem."); return@action }
+                dialog.dismiss(); runGenerate(prompt, size)
+            }, ui.lp(MATCH, dp(48), top = 14))
+        }
+    }
+
+    private fun runGenerate(prompt: String, size: Int) {
+        val box = ui.column().apply { setPadding(dp(24), dp(18), dp(24), dp(8)) }
+        val label = ui.text("Preparando o pedido…", 15f, C.TX, bold = true)
+        val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { isIndeterminate = true; max = 100 }
+        box.addView(label); box.addView(ui.text(prompt, 12f, C.TX2).apply { maxLines = 3 }, ui.lp(top = 6)); box.addView(bar, ui.lp(MATCH, WRAP, top = 14))
+        var cancelled = false
+        val waiting = AlertDialog.Builder(this).setView(box).setNegativeButton("Fechar") { _, _ -> cancelled = true }.setCancelable(false).show()
+        worker.execute {
+            val outcome = runCatching {
+                var job = api.call("/api/local-tools/generate", obj("prompt" to prompt, "size" to size))
+                val id = job.str("id")
+                val deadline = System.currentTimeMillis() + 8 * 60_000
+                while (job.str("status") in setOf("queued", "running") && !cancelled && System.currentTimeMillis() < deadline) {
+                    Thread.sleep(800)
+                    job = api.call("/api/local-tools/image/${enc(id)}")
+                    val p = (job.optDouble("progress", 0.0) * 100).toInt()
+                    val st = job.str("status")
+                    runOnUiThread { label.text = if (st == "queued") "Na fila…" else if (p < 20) "Preparando o pedido…" else "Desenhando… $p%"; if (p >= 20) { bar.isIndeterminate = false; bar.progress = p } }
+                }
+                job
+            }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                runCatching { waiting.dismiss() }
+                if (cancelled) return@runOnUiThread
+                outcome.onFailure { ui.toast(it.message ?: "Falha ao gerar.") }.onSuccess { job ->
+                    if (job.str("status") == "completed") { haptic(); val r = job.optJSONObject("result") ?: JSONObject(); showApiImage(r.str("apiPath"), "Gerada no servidor · ${r.optInt("width")} px", result = true) }
+                    else AlertDialog.Builder(this).setTitle("Não deu certo").setMessage(job.str("error").ifBlank { "Ainda processando; tente de novo em instantes." }).setPositiveButton("OK", null).show()
+                }
+            }
+        }
+    }
+
+    // ───────────────────────── Meeting minutes ─────────────────────────
+
+    private var minutesStreamer: VoiceStreamer? = null
+
+    /** Records a meeting (transcribed while recording) and turns it into an "ata". */
+    private fun minutesRecorder() {
+        if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(android.Manifest.permission.RECORD_AUDIO), ASK_MIC); ui.toast("Libere o microfone e toque de novo em Gravar ata."); return
+        }
+        if (minutesStreamer != null || voiceActive() || voice.recording) { ui.toast("Já existe uma gravação em andamento."); return }
+        stopSpeaking()
+        fullscreen { frame, dialog ->
+            dialog.setCancelable(false)
+            val col = ui.column().apply { gravity = Gravity.CENTER_HORIZONTAL; setPadding(dp(28), dp(60), dp(28), dp(28)) }
+            col.addView(ui.text("Ata de reunião", 22f, bold = true))
+            col.addView(ui.text("Deixe o celular perto de quem fala e o app aberto. A transcrição acontece enquanto grava (até 2 h).", 13f, C.TX2).apply { gravity = Gravity.CENTER }, ui.lp(top = 8))
+            val dot = ui.dot(C.RED, 18).also { pulse(it) }
+            col.addView(dot, ui.lp(dp(18), dp(18), top = 40))
+            val timer = ui.text("0:00", 44f, C.TX, mono = true)
+            col.addView(timer, ui.lp(WRAP, WRAP, top = 16))
+            val status = ui.text("Conectando…", 13f, C.TX2).apply { gravity = Gravity.CENTER }
+            col.addView(status, ui.lp(top = 8))
+            val stopBtn = ui.action("■  Encerrar e gerar ata", primary = true) {}
+            col.addView(stopBtn, ui.lp(MATCH, dp(54), top = 48))
+            val cancelBtn = ui.action("Cancelar gravação") {}
+            col.addView(cancelBtn, ui.lp(MATCH, dp(46), top = 10))
+            frame.addView(ScrollView(this).apply { isFillViewport = true; addView(col) }, FrameLayout.LayoutParams(MATCH, MATCH))
+            window.decorView.keepScreenOn = true
+
+            val upload = Executors.newSingleThreadExecutor()
+            var sessionId = ""; var uploadError = ""; var sent = 0; var ended = false
+            val streamer = VoiceStreamer(
+                onChunk = { seq, wav, final ->
+                    upload.execute {
+                        if (uploadError.isNotEmpty() || sessionId.isEmpty()) return@execute
+                        runCatching {
+                            api.call("/api/voice/sessions/${enc(sessionId)}/chunks", obj("seq" to seq, "mime" to "audio/wav", "final" to final, "data" to android.util.Base64.encodeToString(wav, android.util.Base64.NO_WRAP)))
+                            if (final) api.call("/api/voice/sessions/${enc(sessionId)}/finish", JSONObject())
+                            sent++
+                        }.onFailure { uploadError = it.message ?: "falha de conexão" }
+                    }
+                },
+                onLevel = { level -> runOnUiThread { dot.scaleX = 1f + level * 1.5f; dot.scaleY = 1f + level * 1.5f } },
+                maxSeconds = 2 * 3600,
+            )
+            upload.execute { runCatching { sessionId = api.call("/api/voice/sessions", JSONObject()).str("id") }.onFailure { uploadError = it.message ?: "servidor indisponível" } }
+            runCatching { streamer.start() }.onFailure { ui.toast("Microfone indisponível: ${it.message}"); dialog.dismiss(); window.decorView.keepScreenOn = false; return@fullscreen }
+            minutesStreamer = streamer
+            val tick = object : Runnable {
+                override fun run() {
+                    if (ended || !dialog.isShowing) return
+                    val sec = streamer.elapsedMs / 1000
+                    timer.text = if (sec >= 3600) "${sec / 3600}:${"%02d".format((sec % 3600) / 60)}:${"%02d".format(sec % 60)}" else "${sec / 60}:${"%02d".format(sec % 60)}"
+                    status.text = if (uploadError.isNotEmpty()) "Problema de conexão: $uploadError" else "Gravando · ${sent} trecho${if (sent == 1) "" else "s"} enviado${if (sent == 1) "" else "s"} para transcrição"
+                    if (!streamer.active) { finishMinutes(dialog, status, stopBtn, cancelBtn, upload) { sessionId } ; return }
+                    clock.postDelayed(this, 500)
+                }
+            }
+            clock.post(tick)
+            stopBtn.setOnClickListener { haptic(); stopBtn.isEnabled = false; streamer.stop() } // the tick loop sees it stop and continues
+            cancelBtn.setOnClickListener {
+                AlertDialog.Builder(this).setTitle("Cancelar a gravação?").setMessage("O áudio e a transcrição desta reunião serão descartados.")
+                    .setPositiveButton("Descartar") { _, _ ->
+                        ended = true; streamer.cancel(); minutesStreamer = null; window.decorView.keepScreenOn = false
+                        val id = sessionId; if (id.isNotEmpty()) worker.execute { runCatching { api.call("/api/voice/sessions/${enc(id)}", method = "DELETE") } }
+                        upload.shutdown(); dialog.dismiss()
+                    }.setNegativeButton("Continuar gravando", null).show()
+            }
+        }
+    }
+
+    private fun finishMinutes(dialog: Dialog, status: TextView, stopBtn: TextView, cancelBtn: TextView, upload: java.util.concurrent.ExecutorService, session: () -> String) {
+        minutesStreamer = null
+        window.decorView.keepScreenOn = false
+        stopBtn.isEnabled = false; stopBtn.text = "Gerando a ata…"; cancelBtn.visibility = View.GONE
+        status.text = "Enviando o final da gravação…"
+        upload.execute {
+            val result = runCatching {
+                val id = session().ifEmpty { error("A gravação não chegou ao servidor.") }
+                var job = api.call("/api/local-tools/minutes", obj("sessionId" to id))
+                val jobId = job.str("id")
+                val deadline = System.currentTimeMillis() + 90 * 60_000
+                while (job.str("status") !in setOf("completed", "failed") && System.currentTimeMillis() < deadline) {
+                    val text = when (job.str("status")) { "transcribing" -> job.str("progress").ifBlank { "Terminando a transcrição…" }; else -> job.str("progress").ifBlank { "Escrevendo a ata…" } }
+                    runOnUiThread { status.text = "$text\nPode fechar o app: a ata fica salva em Ferramentas locais › Atas." }
+                    Thread.sleep(2000)
+                    job = api.call("/api/local-tools/minutes/jobs/${enc(jobId)}")
+                }
+                if (job.str("status") != "completed") error(job.str("error").ifBlank { "A ata não ficou pronta a tempo." })
+                api.call("/api/local-tools/minutes/${enc(job.str("minutesId"))}")
+            }
+            upload.shutdown()
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                runCatching { dialog.dismiss() }
+                result.onSuccess { haptic(); minutesViewer(it) }
+                    .onFailure { AlertDialog.Builder(this).setTitle("Não consegui gerar a ata").setMessage(it.message).setPositiveButton("OK", null).show() }
+            }
+        }
+    }
+
+    private fun minutesViewer(data: JSONObject) {
+        val markdown = data.str("markdown")
+        fullscreen { frame, dialog ->
+            val col = ui.column().apply { setPadding(dp(18), dp(52), dp(18), dp(24)) }
+            md.render(markdown, col)
+            val row1 = ui.row()
+            row1.addView(ui.action("Copiar") { copyText(markdown) }, ui.lp(0, dp(44), 1f, end = 8))
+            row1.addView(ui.action("Compartilhar") {
+                startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_SUBJECT, data.str("title")).putExtra(Intent.EXTRA_TEXT, markdown), "Compartilhar ata"))
+            }, ui.lp(0, dp(44), 1f))
+            col.addView(row1, ui.lp(top = 18))
+            col.addView(ui.action("Levar para a conversa", primary = true) {
+                dialog.dismiss()
+                if (::composer.isInitialized && tab == TAB_CHAT) { composer.append(if (composer.text.isBlank()) markdown else "\n\n$markdown"); composer.requestFocus() }
+                else { copyText(markdown); ui.toast("Abra uma conversa: a ata foi copiada.") }
+            }, ui.lp(MATCH, dp(46), top = 8))
+            col.addView(ui.action("Ver transcrição completa") {
+                ui.sheet("Transcrição") { body, _ -> body.addView(ui.text(data.str("transcript"), 13f, C.TX2).apply { setTextIsSelectable(true) }) }
+            }, ui.lp(MATCH, dp(44), top = 8))
+            frame.addView(ScrollView(this).apply { addView(col) }, FrameLayout.LayoutParams(MATCH, MATCH))
+        }
+    }
+
+    private fun minutesList(target: LinearLayout) {
+        request({ api.call("/api/local-tools/minutes").optJSONArray("items").objects() }, onError = {}, scoped = false) { items ->
+            target.removeAllViews()
+            if (items.isEmpty()) { target.addView(ui.text("Nenhuma ata ainda.", 12f, C.TX3)); return@request }
+            items.take(8).forEach { m ->
+                target.addView(ui.text("📝  ${m.str("title")} · ${ago(m.optLong("createdAt"))}", 12.5f, C.TX).apply {
+                    setPadding(dp(4), dp(8), dp(4), dp(8))
+                    setOnClickListener { request({ api.call("/api/local-tools/minutes/${enc(m.str("id"))}") }, scoped = false) { minutesViewer(it) } }
+                })
+            }
+        }
+    }
+
+    // ───────────────────────── Local tools center ─────────────────────────
+
+    private fun localToolsSheet() {
+        ui.sheet("Ferramentas locais") { body, dialog ->
+            body.addView(ui.text("Modelos que rodam na sua VPS: grátis, sem gastar créditos de IA. Carregam quando usados e liberam a memória depois.", 12.5f, C.TX2), ui.lp(bottom = 12))
+            val content = ui.column()
+            body.addView(content)
+            content.addView(ui.text("Carregando…", 13f, C.TX3))
+            fun load() {
+                request({ api.call("/api/local-tools") }, onError = { content.removeAllViews(); content.addView(ui.text(it, 13f, C.RED)) }, scoped = false) { data ->
+                    if (!dialog.isShowing) return@request
+                    content.removeAllViews()
+                    val settings = data.optJSONObject("settings") ?: JSONObject()
+                    val enabled = settings.optJSONObject("enabled") ?: JSONObject()
+                    fun save(patch: JSONObject) {
+                        request({ api.call("/api/local-tools/settings", patch) }, scoped = false) { haptic(); load() }
+                    }
+                    // Preference the agents follow when choosing between local tools and doing it themselves.
+                    content.addView(ui.caption("Preferência para os agentes"), ui.lp(bottom = 6))
+                    content.addView(ui.segmented(listOf("Econômico", "Qualidade"), if (settings.str("mode") == "qualidade") 1 else 0) {
+                        save(obj("mode" to if (it == 1) "qualidade" else "economico"))
+                    })
+                    content.addView(ui.text(if (settings.str("mode") == "qualidade") "Claude e Codex fazem eles mesmos; usam as ferramentas locais só se você pedir (“usa o local”)." else "Para tarefas simples, Claude e Codex preferem as ferramentas locais. Diga “capricha” para pedir que façam eles mesmos.", 11.5f, C.TX3), ui.lp(top = 6, bottom = 14))
+
+                    data.optJSONArray("tools").objects().forEach { tool ->
+                        val card = ui.card(C.CARD, C.LINE, 16, 12)
+                        val head = ui.row()
+                        val state = tool.str("state")
+                        val color = when { tool.has("available") && !tool.optBoolean("available") -> C.RED; state == "ready" -> C.GREEN; state == "loading" -> C.AMBER; else -> C.TX3 }
+                        head.addView(ui.dot(color, 8).also { if (state == "loading") pulse(it) }, ui.lp(dp(8), dp(8), end = 8))
+                        head.addView(ui.text(tool.str("label"), 14.5f, bold = true), ui.lp(0, WRAP, 1f))
+                        val stateText = when {
+                            tool.has("available") && !tool.optBoolean("available") -> "Indisponível"
+                            state == "ready" -> "Carregado · ${tool.optInt("ramMb")} MB"
+                            state == "loading" -> "Carregando…"
+                            tool.str("id") == "voice" -> tool.str("model").ifBlank { "Pronto" }
+                            else -> "Parado (sem uso de memória)"
+                        }
+                        head.addView(ui.text(stateText, 11.5f, C.TX3))
+                        card.addView(head)
+                        card.addView(ui.text(tool.str("description"), 12f, C.TX2), ui.lp(top = 4))
+                        if (tool.str("id") == "tts") {
+                            val tts = settings.optJSONObject("tts") ?: JSONObject()
+                            card.addView(ui.text("Voz", 11.5f, C.TX3, bold = true), ui.lp(top = 10, bottom = 6))
+                            card.addView(ui.flow(data.optJSONArray("voices").objects().map { v ->
+                                ui.choice(v.str("label"), tts.str("voice") == v.str("id")) { save(obj("tts" to obj("voice" to v.str("id")))) }
+                            }))
+                            card.addView(ui.text("Velocidade", 11.5f, C.TX3, bold = true), ui.lp(top = 10, bottom = 6))
+                            card.addView(ui.flow(listOf(0.9, 1.0, 1.1, 1.25, 1.4).map { sp ->
+                                ui.choice("${sp}×".replace(".0×", "×"), kotlin.math.abs(tts.optDouble("speed", 1.1) - sp) < 0.01) { save(obj("tts" to obj("speed" to sp))) }
+                            }))
+                            card.addView(ui.action("▶  Ouvir amostra") { speak("Olá! Esta é a voz natural do Harness, gerada no seu servidor. Pronto, a atualização foi publicada.") }, ui.lp(MATCH, dp(40), top = 10))
+                        }
+                        if (tool.str("id") == "search") {
+                            card.addView(ui.text("${tool.optInt("indexed")} conversas indexadas · ${tool.optInt("chunks")} trechos${if (tool.optBoolean("backfilling")) " · atualizando…" else ""}", 11.5f, C.TX2), ui.lp(top = 6))
+                            card.addView(ui.action("Atualizar índice agora") {
+                                request({ api.call("/api/local-tools/reindex", JSONObject()) }, scoped = false) { ui.toast("Indexando em segundo plano.") }
+                            }, ui.lp(MATCH, dp(40), top = 8))
+                        }
+                        if (tool.str("id") == "assistant") {
+                            card.addView(ui.text("Modelo", 11.5f, C.TX3, bold = true), ui.lp(top = 10, bottom = 6))
+                            card.addView(ui.flow(data.optJSONArray("models").objects().map { m ->
+                                ui.choice(m.str("label"), settings.str("assistantModel") == m.str("id")) { save(obj("assistantModel" to m.str("id"))) }
+                            }))
+                            if (tool.optInt("queued") > 0) card.addView(ui.text("${tool.optInt("queued")} tarefa(s) na fila", 11.5f, C.LAV), ui.lp(top = 6))
+                            if (state != "idle") card.addView(ui.action("Liberar memória agora") {
+                                request({ api.call("/api/local-tools/unload", JSONObject()) }, scoped = false) { ui.toast("Assistente descarregado."); load() }
+                            }, ui.lp(MATCH, dp(40), top = 10))
+                        }
+                        content.addView(card, ui.lp(bottom = 10))
+                    }
+
+                    content.addView(ui.action("✦  Gerar imagem (experimental)") { dialog.dismiss(); generateImageSheet() }, ui.lp(MATCH, dp(44), bottom = 12))
+                    content.addView(ui.caption("Atas de reunião"), ui.lp(top = 4, bottom = 6))
+                    content.addView(ui.action("🎙  Gravar ata de reunião", primary = true) { dialog.dismiss(); minutesRecorder() }, ui.lp(MATCH, dp(46), bottom = 6))
+                    val atas = ui.column(); content.addView(atas, ui.lp(bottom = 12)); minutesList(atas)
+                    content.addView(ui.caption("Automações"), ui.lp(top = 4, bottom = 6))
+                    fun toggle(key: String, title: String, note: String) {
+                        val on = enabled.optBoolean(key, true)
+                        menuOption(content, "${if (on) "●" else "○"}  $title", "${if (on) "Ligado" else "Desligado"} · $note") { save(obj("enabled" to obj(key to !on))) }
+                    }
+                    toggle("assistant", "Assistente local", "desligar para todas as tarefas abaixo")
+                    toggle("summaries", "Resumos e etiquetas das conversas", "aparecem no seletor de conversas")
+                    toggle("autoTitles", "Títulos automáticos", "só para conversas ainda sem nome")
+                    toggle("voiceCleanup", "Limpar transcrição de voz", "pontua e tira “é, né…” depois do refinamento")
+                    toggle("tts", "Voz natural", "usada no botão Ouvir")
+                    toggle("search", "Busca por significado", "indexa as conversas em segundo plano")
+                    toggle("mcp", "Disponível para Claude e Codex", "eles podem chamar as ferramentas locais")
+
+                    val activity = data.optJSONArray("activity").objects()
+                    if (activity.isNotEmpty()) {
+                        content.addView(ui.caption("Uso recente"), ui.lp(top = 8, bottom = 6))
+                        val box = ui.card(C.CARD, C.LINE, 14, 10)
+                        activity.take(10).forEach { a ->
+                            val ok = a.optBoolean("ok", true)
+                            box.addView(ui.text("${if (ok) "✓" else "✕"}  ${a.str("task")} · ${duration(a.optLong("ms"))} · ${ago(a.optLong("at"))}", 11.5f, if (ok) C.TX2 else C.RED), ui.lp(bottom = 4))
+                        }
+                        content.addView(box)
+                    }
+                }
+            }
+            load()
+        }
+    }
+
+    private fun summarySheet(id: String, title: String) {
+        ui.sheet("Resumo") { body, dialog ->
+            body.addView(ui.text(title, 14f, C.TX, bold = true), ui.lp(bottom = 8))
+            val text = ui.text("Consultando…", 13.5f, C.TX2)
+            body.addView(text)
+            fun show(s: JSONObject?) {
+                if (s == null) { text.text = "Ainda sem resumo."; return }
+                text.text = s.str("summary") + (s.optJSONArray("tags").strings().takeIf { it.isNotEmpty() }?.joinToString("  ", "\n\n") { "#$it" } ?: "")
+            }
+            request({ api.call("/api/local-tools/summaries/${enc(id)}").optJSONObject("summary") }, onError = { text.text = it }, scoped = false) { show(it) }
+            body.addView(ui.action("Gerar resumo agora (local)") {
+                text.text = "Gerando com o assistente local… (pode levar alguns segundos)"
+                request({ api.call("/api/local-tools/summaries/${enc(id)}", JSONObject()).optJSONObject("summary") }, onError = { text.text = it }, scoped = false) { if (dialog.isShowing) show(it) }
+            }, ui.lp(MATCH, dp(44), top = 14))
+        }
     }
 
     private fun logout() {
@@ -1904,7 +3448,8 @@ class MainActivity : Activity() {
         val tools = ui.row()
         tools.addView(ui.action("Saúde da VPS  ›") { serverHealthSheet() }, ui.lp(0, dp(46), 1f, end = 8))
         tools.addView(ui.action("Terminal  ›") { terminalScreen() }, ui.lp(0, dp(46), 1f))
-        root.addView(tools, 1, ui.lp(MATCH, WRAP, start = 14, end = 14, bottom = 10))
+        root.addView(tools, 1, ui.lp(MATCH, WRAP, start = 14, end = 14, bottom = 8))
+        root.addView(ui.action("✦  Ferramentas locais  ›") { localToolsSheet() }.apply { contentDescription = "Ferramentas locais: assistente, voz e automações" }, 2, ui.lp(MATCH, dp(46), start = 14, end = 14, bottom = 10))
         list.addView(ui.text("Carregando contas…", 13.5f, C.TX3))
         request({ api.call("/api/accounts") }, onError = { list.removeAllViews(); list.addView(ui.text(it, 13.5f, C.RED)) }) { data ->
             accounts = data.optJSONArray("accounts").objects(); rotation = data.optJSONObject("rotation") ?: JSONObject()
@@ -2178,8 +3723,20 @@ class MainActivity : Activity() {
     private fun versionName(): String = runCatching { packageManager.getPackageInfo(packageName, 0).versionName ?: "" }.getOrDefault("")
 
     private fun appMenu() {
-        AlertDialog.Builder(this).setTitle("Codex Harness ${versionName()}").setItems(arrayOf("Verificar atualizações", "Abrir Web Harness", "Sair da conta")) { _, i ->
-            when (i) { 0 -> checkUpdate(manual = true); 1 -> openLink("$BASE/"); 2 -> logout() }
+        val bioLabel = if (api.biometricEnabled()) "Desativar biometria" else "Ativar biometria"
+        AlertDialog.Builder(this).setTitle("Codex Harness ${versionName()}").setItems(arrayOf("Verificar atualizações", bioLabel, "Abrir Web Harness", "Sair da conta")) { _, i ->
+            when (i) {
+                0 -> checkUpdate(manual = true)
+                1 -> if (api.biometricEnabled()) {
+                    AlertDialog.Builder(this).setTitle("Desativar biometria?").setMessage("O app voltará a abrir com a sessão salva sem pedir biometria.")
+                        .setPositiveButton("Desativar") { _, _ -> runCatching { api.disableBiometric() }.onSuccess { ui.toast("Biometria desativada.") }.onFailure { ui.toast("Não consegui alterar: ${it.message}") } }
+                        .setNegativeButton("Cancelar", null).show()
+                } else AlertDialog.Builder(this).setTitle("Ativar biometria?")
+                    .setMessage("A biometria protege a sessão salva neste aparelho. Será solicitada quando o processo do app for reiniciado. Após reiniciar o celular, notificações ficam pausadas até desbloquear o app.")
+                    .setPositiveButton("Ativar") { _, _ -> enableBiometric() }.setNegativeButton("Cancelar", null).show()
+                2 -> openLink("$BASE/")
+                3 -> logout()
+            }
         }.show()
     }
 
@@ -2442,10 +3999,19 @@ class MainActivity : Activity() {
 
     // ───────────────────────── Updates ─────────────────────────
 
-    private var updateChecked = false
+    private var lastUpdateCheck = 0L
+    private var updateDialog: AlertDialog? = null
+    /** Automatic check on every return to the app (and while it stays open), at most every 5 minutes. */
+    private fun maybeCheckUpdate() {
+        val now = System.currentTimeMillis()
+        if (now - lastUpdateCheck < 5 * 60_000L) return
+        lastUpdateCheck = now
+        checkUpdate(manual = false)
+    }
     private fun checkUpdate(manual: Boolean) {
+        if (manual) lastUpdateCheck = System.currentTimeMillis()
         worker.execute {
-            val result = runCatching { api.call("/android-release.json") }
+            val result = runCatching { api.call("/android-release.json?t=${System.currentTimeMillis()}") }
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 result.onFailure { if (manual) ui.toast("Não foi possível verificar atualizações.") }
@@ -2453,12 +4019,18 @@ class MainActivity : Activity() {
                     val installed = packageManager.getPackageInfo(packageName, 0)
                     @Suppress("DEPRECATION")
                     val versionCode = if (Build.VERSION.SDK_INT >= 28) installed.longVersionCode else installed.versionCode.toLong()
-                    if (release.optLong("versionCode") <= versionCode) { if (manual) ui.toast("Você já está na versão mais recente."); return@onSuccess }
-                    AlertDialog.Builder(this).setTitle("Atualização disponível")
+                    val latest = release.optLong("versionCode")
+                    if (latest <= versionCode) { if (manual) ui.toast("Você já está na versão ${installed.versionName}, a mais recente."); return@onSuccess }
+                    // "Depois" silences this version for 6 hours on automatic checks; the menu always shows it.
+                    val snoozed = prefs.getLong("updateSnoozeCode", 0L) == latest && System.currentTimeMillis() < prefs.getLong("updateSnoozeUntil", 0L)
+                    if (!manual && snoozed) return@onSuccess
+                    if (updateDialog?.isShowing == true) return@onSuccess
+                    updateDialog = AlertDialog.Builder(this).setTitle("Atualização disponível")
                         .setMessage("Codex Harness ${release.str("versionName")}\n\n${release.str("notes")}")
                         .setPositiveButton("Atualizar agora") { _, _ -> installUpdate(release) }
                         .setNeutralButton("Página") { _, _ -> openLink("$BASE/android.html") }
-                        .setNegativeButton("Depois", null).show()
+                        .setNegativeButton("Depois") { _, _ -> prefs.edit().putLong("updateSnoozeCode", latest).putLong("updateSnoozeUntil", System.currentTimeMillis() + 6 * 3600_000L).apply() }
+                        .show()
                 }
             }
         }
@@ -2469,7 +4041,7 @@ class MainActivity : Activity() {
 class PasteAwareEditText(context: android.content.Context, private val onFiles: (List<Uri>) -> Unit) : EditText(context) {
     init {
         if (android.os.Build.VERSION.SDK_INT >= 31) {
-            setOnReceiveContentListener(arrayOf("image/*", "application/pdf", "text/plain", "*/*"), android.view.OnReceiveContentListener { view, payload ->
+            setOnReceiveContentListener(arrayOf("image/*", "video/*", "audio/*", "application/*", "text/*"), android.view.OnReceiveContentListener { view, payload ->
                 val clip = payload.clip
                 val uris = (0 until clip.itemCount).map { clip.getItemAt(it) }.filter { it.uri != null && it.text.isNullOrEmpty() }.mapNotNull { it.uri }
                 if (uris.isNotEmpty()) { view.post { onFiles(uris) }; null } else payload // plain text keeps flowing into the field

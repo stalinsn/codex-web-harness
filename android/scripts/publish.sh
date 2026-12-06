@@ -96,5 +96,17 @@ if [ "${HARNESS_PUBLISH_SKIP_RESTART:-0}" = 1 ]; then
   echo "Publicação preparada para uma troca de release coordenada."
   exit 0
 fi
-sudo -n systemd-run --quiet --unit="harness-publish-$CODE-$(date +%s)" --on-active=5 "$HARNESS/restart-when-idle.sh" "$STATUS" "$CHECK"
-echo "Publicação de $NAME preparada. O harness reinicia quando ficar ocioso; resultado em $STATUS."
+# Since the server reads the release files from disk, the new version is live right away;
+# only server code changes need HARNESS_PUBLISH_RESTART=1 (restart when idle).
+if [ "${HARNESS_PUBLISH_RESTART:-0}" = 1 ]; then
+  sudo -n systemd-run --quiet --unit="harness-publish-$CODE-$(date +%s)" --on-active=5 "$HARNESS/restart-when-idle.sh" "$STATUS" "$CHECK"
+  echo "Publicação de $NAME preparada. O harness reinicia quando ficar ocioso; resultado em $STATUS."
+  exit 0
+fi
+if result=$(bash "$CHECK" 2>&1); then
+  echo "$(date -u +%FT%TZ) Verificação OK: $result" >> "$STATUS"; echo "Publicado e no ar: $result"
+else
+  echo "$(date -u +%FT%TZ) Verificação imediata falhou (o servidor ainda pode precisar reiniciar): $result" >> "$STATUS"
+  sudo -n systemd-run --quiet --unit="harness-publish-$CODE-$(date +%s)" --on-active=5 "$HARNESS/restart-when-idle.sh" "$STATUS" "$CHECK"
+  echo "Verificação imediata falhou; reinício agendado para quando o harness ficar ocioso. Detalhe: $result"
+fi

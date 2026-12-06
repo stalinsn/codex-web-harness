@@ -35,7 +35,7 @@ export function mergeThreads(codexThreads, localThreads, internalCodexThreadIds 
   return [...merged, ...localThreads.slice(local)];
 }
 
-export function registerThreadRoutes(router, { codex, events, localThreads }) {
+export function registerThreadRoutes(router, { codex, events, localThreads, orchestrator, localTools }) {
   router.get('/api/threads', async ({ res, url }) => {
     const params = { limit: 50, sortKey: 'updated_at', sortDirection: 'desc' };
     const search = url.searchParams.get('search')?.trim();
@@ -44,7 +44,9 @@ export function registerThreadRoutes(router, { codex, events, localThreads }) {
     const result = await codex.rpc('thread/list', params);
     const local = localThreads.list({ archived: params.archived === true, search: search || '' });
     const hiddenSubagents = await subagentThreadIds(config.codexHome);
-    return json(res, 200, { threads: mergeThreads(result.data || [], local, localThreads.internalCodexThreadIds(), hiddenSubagents), nextCursor: result.nextCursor || null });
+    const threads = mergeThreads(result.data || [], local, localThreads.internalCodexThreadIds(), hiddenSubagents)
+      .map((thread) => { const summary = localTools?.summaryOf(thread.id); return summary ? { ...thread, localSummary: { summary: summary.summary, tags: summary.tags, title: summary.title } } : thread; });
+    return json(res, 200, { threads, nextCursor: result.nextCursor || null });
   });
 
   router.get(thread('context-usage'), ({ res, params: [threadId] }) => json(res, 200, { contextUsage: codex.threadContextUsage.get(threadId) || null }));
@@ -73,6 +75,8 @@ export function registerThreadRoutes(router, { codex, events, localThreads }) {
   router.post(thread('archive'), async ({ res, params: [threadId] }) => {
     await codex.rpc('thread/archive', { threadId });
     codex.resumedThreads.delete(threadId);
+    await orchestrator?.forgetThread(threadId);
+    localTools?.search.forget(threadId);
     return json(res, 200, { ok: true });
   });
 

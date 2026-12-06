@@ -80,6 +80,7 @@ function renderTaskDetail(task) {
   $('#openTaskThread').hidden = !task.threadId;
   $('#openTaskThread').dataset.threadId = task.threadId || '';
   $('#stopTask').hidden = !active;
+  $('#removeTask').hidden = active;
   $('#resumeTask').hidden = active;
   $('#taskNoteField').hidden = active;
   $('#resumeTask').textContent = task.status === 'completed' ? 'Continuar com nova orientação' : 'Retomar';
@@ -100,6 +101,21 @@ export function onTaskUpdated(summary) {
   if (index >= 0) state.tasks[index] = summary; else state.tasks.unshift(summary);
   renderTasks();
   if (summary.id === state.openTaskId) refreshOpenTask();
+}
+
+export function onTaskRemoved({ id } = {}) {
+  state.tasks = state.tasks.filter((task) => task.id !== id);
+  renderTasks();
+  if (id && id === state.openTaskId && $('#taskDetailDialog').open) $('#taskDetailDialog').close();
+}
+
+async function removeTask() {
+  const id = state.openTaskId;
+  if (!id || !window.confirm('Remover esta execução da lista? O histórico dela será apagado; a conversa vinculada continua.')) return;
+  try {
+    await api(`/api/tasks/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    onTaskRemoved({ id });
+  } catch (error) { toast(error.message, 'error'); }
 }
 
 export function onTaskEvent({ taskId, event }) {
@@ -172,6 +188,7 @@ export function bindTaskEvents() {
   $('#closeTaskDetail').addEventListener('click', () => $('#taskDetailDialog').close());
   $('#taskDetailDialog').addEventListener('close', () => { state.openTaskId = ''; });
   $('#stopTask').addEventListener('click', () => taskCommand('stop'));
+  $('#removeTask').addEventListener('click', removeTask);
   $('#resumeTask').addEventListener('click', () => taskCommand('resume'));
   $('#continueElsewhere').addEventListener('click', continueElsewhere);
   $('#openTaskThread').addEventListener('click', () => {

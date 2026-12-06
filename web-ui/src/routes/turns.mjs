@@ -68,7 +68,7 @@ async function sendLocalTurn(res, body, { providerChat, codex }) {
   return json(res, 202, result.queued ? result : { threadId, turn: { id: result.turnId } });
 }
 
-export function registerTurnRoutes(router, { codex, events, providerChat }) {
+export function registerTurnRoutes(router, { codex, events, providerChat, accounts }) {
   router.post(/^\/api\/threads\/([a-zA-Z0-9_-]{1,100})\/steer$/, async ({ req, res, params: [threadId] }) => {
     const body = await readBody(req);
     const text = typeof body.text === 'string' ? body.text.trim() : '';
@@ -94,9 +94,10 @@ export function registerTurnRoutes(router, { codex, events, providerChat }) {
     const accessMode = body.accessMode == null ? '' : String(body.accessMode);
     if (accessMode && !ACCESS_MODES.has(accessMode)) return fail(res, 400, 'Modo de desenvolvimento inválido.');
     const text = typeof body.text === 'string' ? body.text.trim() : '';
-    const selectedModel = codex.findModel(body.model || codex.defaultModelId());
+    const account = accounts.registry.get('codex');
+    const selectedModel = codex.findModel(body.model || account?.model || codex.defaultModelId());
     if (!selectedModel) return fail(res, 400, 'Selecione um modelo disponível para a conta autenticada.');
-    const effort = String(body.effort || selectedModel.defaultReasoningEffort || 'medium');
+    const effort = String(body.effort || (!body.model ? account?.effort : '') || selectedModel.defaultReasoningEffort || 'medium');
     const supportedEfforts = (selectedModel.supportedReasoningEfforts || []).map((item) => item.reasoningEffort);
     if (!supportedEfforts.includes(effort)) return fail(res, 400, 'O nível de raciocínio não é compatível com o modelo selecionado.');
     const cwd = await validateCwd(body.cwd || config.defaultCwd);

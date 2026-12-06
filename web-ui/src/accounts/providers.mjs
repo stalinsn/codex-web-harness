@@ -31,7 +31,10 @@ export const PROVIDERS = {
     kind: 'cli',
     bin: 'claude',
     isolation: { env: 'CLAUDE_CONFIG_DIR' },
-    args: ['-p', '{prompt}', '--output-format', 'stream-json', '--verbose', '--include-partial-messages', ['--model', '{model}'], ['--effort', '{effort}'], ['--permission-mode', '{permissionMode}']],
+    // The prompt goes through stdin (stream-json), which stays open while the turn runs so
+    // follow-up messages ("orientações") are injected between tool calls, like in the CLI.
+    args: ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--replay-user-messages', '--verbose', '--include-partial-messages', ['--model', '{model}'], ['--effort', '{effort}'], ['--permission-mode', '{permissionMode}']],
+    streamInput: true,
     resumeArgs: ['--resume', '{sessionId}'],
     permissionMode: 'acceptEdits',
     parser: 'claude',
@@ -118,6 +121,8 @@ export const PROVIDERS = {
 };
 
 export const PROVIDER_IDS = Object.keys(PROVIDERS);
+
+export const ANTIGRAVITY_ENCODED_EFFORT = /-(low|medium|high|xhigh|max)$/i;
 
 /** Expand an args template. Optional groups disappear when a placeholder is empty. */
 export function expandArgs(template, values) {

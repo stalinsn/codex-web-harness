@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import readline from 'node:readline';
 import { config } from '../config.mjs';
 import { getParser, looksRateLimited, resetFromText } from './parsers.mjs';
-import { PROVIDERS, expandArgs } from './providers.mjs';
+import { ANTIGRAVITY_ENCODED_EFFORT, PROVIDERS, expandArgs } from './providers.mjs';
 import { readSecretsSync } from './secrets.mjs';
 
 const KILL_GRACE_MS = 5000;
@@ -28,23 +28,46 @@ export function commandFor(account) {
 /**
  * @returns {Promise<{status: 'completed'|'rate-limited'|'failed'|'stopped', text: string, sessionId: string, resetsAt: number, error: string}>}
  */
-export function runCliSegment({ account, prompt, cwd, sessionId = '', onEvent = () => {}, signal, timeoutMs = 2 * 60 * 60 * 1000 }) {
+export function runCliSegment({ account, prompt, cwd, sessionId = '', onEvent = () => {}, signal, controls = null, timeoutMs = 2 * 60 * 60 * 1000 }) {
   const preset = PROVIDERS[account.provider];
-  const values = { prompt, cwd, model: account.model, effort: account.effort, permissionMode: account.permissionMode || preset.permissionMode || '', sessionId };
+  const effort = account.provider === 'antigravity' && ANTIGRAVITY_ENCODED_EFFORT.test(account.model || '')
+    ? ''
+    : account.effort;
+  const values = { prompt, cwd, model: account.model, effort, permissionMode: account.permissionMode || preset.permissionMode || '', sessionId };
   const args = expandArgs(account.args || preset.args, values);
   if (sessionId) args.push(...expandArgs(account.resumeArgs || preset.resumeArgs || [], values));
   const parse = getParser(account.parser || preset.parser);
+  // stdin streaming only with the preset's own args (an account-level args override keeps the old mode).
+  const streamInput = Boolean(preset.streamInput) && !account.args;
   const outcome = { status: 'failed', text: '', sessionId, resetsAt: 0, error: '' };
   if (signal?.aborted) return Promise.resolve({ ...outcome, status: 'stopped' });
 
   return new Promise((resolvePromise) => {
     let child;
     try {
-      child = spawn(commandFor(account), args, { cwd, env: accountEnv(account), stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+      child = spawn(commandFor(account), args, { cwd, env: accountEnv(account), stdio: [streamInput ? 'pipe' : 'ignore', 'pipe', 'pipe'], detached: true });
     } catch (error) {
       resolvePromise({ ...outcome, error: error.code === 'E2BIG' ? 'O prompt ficou grande demais para a linha de comando.' : error.message });
       return;
     }
+    // Streaming input: one user message per line. The CLI echoes each message when it takes it
+    // (isReplay); stdin closes at a result once every written message was taken, so a late
+    // message still gets its own answer and nothing is lost.
+    let written = 0;
+    let consumed = 0;
+    let stdinOpen = streamInput;
+    const writeUser = (text) => {
+      if (!stdinOpen) return false;
+      child.stdin.write(`${JSON.stringify({ type: 'user', message: { role: 'user', content: String(text) } })}\n`);
+      written += 1;
+      return true;
+    };
+    const closeStdin = () => { if (stdinOpen) { stdinOpen = false; child.stdin.end(); } };
+    if (streamInput) {
+      child.stdin.on('error', () => { stdinOpen = false; });
+      writeUser(prompt);
+    }
+    if (controls) controls.steer = (text) => (settled ? false : writeUser(text));
     let stderr = '';
     let settled = false;
     let limited = false;
@@ -79,6 +102,7 @@ export function runCliSegment({ account, prompt, cwd, sessionId = '', onEvent = 
       if (event.type === 'text') appendText(event.text, false, event.key);
       if (event.type === 'rate-limit') { limited = true; outcome.resetsAt = event.resetsAt || outcome.resetsAt; outcome.error = event.message || outcome.error; }
       if (event.type === 'result') {
+        if (streamInput && consumed >= written) closeStdin();
         if (event.text) { resultText = event.text; outcome.text = event.text; }
         if (event.sessionId) outcome.sessionId = event.sessionId;
         if (event.ok) outcome.error = '';
@@ -89,6 +113,9 @@ export function runCliSegment({ account, prompt, cwd, sessionId = '', onEvent = 
     };
 
     readline.createInterface({ input: child.stdout }).on('line', (line) => {
+      if (streamInput && line.includes('"isReplay"')) {
+        try { const raw = JSON.parse(line); if (raw.type === 'user' && raw.isReplay) { consumed += 1; return; } } catch { /* regular line */ }
+      }
       let events;
       try { events = parse(line); } catch { events = [{ type: 'text', text: line }]; }
       for (const event of events) handle(event);
@@ -109,6 +136,8 @@ export function runCliSegment({ account, prompt, cwd, sessionId = '', onEvent = 
     });
     child.on('close', (code) => {
       settled = true;
+      stdinOpen = false;
+      if (controls) controls.steer = null;
       clearTimeout(timer);
       signal?.removeEventListener('abort', stop);
       if (!limited && looksRateLimited(stderr) && code !== 0) {
