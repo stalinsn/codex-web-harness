@@ -32,7 +32,7 @@ export function readBody(req, limit = limits.maxBody) {
     req.on('data', (chunk) => {
       size += chunk.length;
       if (size > limit) {
-        rejectPromise(httpError(limit <= limits.maxAuthBody ? 'A solicitação de autenticação é muito grande.' : 'A solicitação ultrapassa o limite de 48 MB.', 413));
+        rejectPromise(httpError(limit <= limits.maxAuthBody ? 'A solicitação de autenticação é muito grande.' : 'A solicitação ultrapassa o limite de 72 MB.', 413));
         req.destroy();
         return;
       }

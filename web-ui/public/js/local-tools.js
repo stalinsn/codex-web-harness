@@ -373,13 +373,15 @@ async function startDictation(btn) {
       await sleep(700);
       data = await session.poll().catch(() => null);
       if (session.error) break;
+      if (edited) break; // the user typed or sent: stop refining, keep their text
       if (data?.finished && !data.pending) {
-        if (!shimmer) { put(data.text); btn.disabled = false; btn.textContent = '🎙 Ditar'; btn.classList.remove('recording'); dictation.active = false; }
+        // Keep the instant browser preview on screen while the accurate pass runs (the quick pass is worse).
+        if (!shimmer) { if (!(preview && data.refining)) put(data.text); btn.disabled = false; btn.textContent = '🎙 Ditar'; btn.classList.remove('recording'); dictation.active = false; }
         if (!data.refining) break;
         if (!shimmer) { shimmer = true; setShimmer(true); }
       }
     }
-    if (data?.text) put(data.text);
+    if (data?.text && !edited && !data.refining) put(data.text);
     setShimmer(false); session.close();
     btn.disabled = false; btn.textContent = '🎙 Ditar'; btn.classList.remove('recording');
     Object.assign(dictation, { active: false, finishing: false, preview: null });

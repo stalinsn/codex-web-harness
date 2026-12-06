@@ -143,9 +143,9 @@ export async function addFiles(files) {
   for (const file of [...files]) {
     const isImage = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(file.type);
     if (file.size > (isImage ? 8 : 12) * 1024 * 1024) { toast(`${file.name}: limite de ${isImage ? 8 : 12} MB por arquivo.`, 'error'); continue; }
-    if (state.files.length >= 8) { toast('O limite é de 8 anexos por mensagem.', 'error'); break; }
-    if (isImage && state.files.filter((entry) => entry.isImage).length >= 4) { toast('O limite é de 4 imagens por mensagem.', 'error'); continue; }
-    if (state.files.reduce((total, entry) => total + (entry.size || 0), 0) + file.size > 24 * 1024 * 1024) { toast('O limite total é de 24 MB por mensagem.', 'error'); continue; }
+    if (state.files.length >= 12) { toast('O limite é de 12 anexos por mensagem.', 'error'); break; }
+    if (isImage && state.files.filter((entry) => entry.isImage).length >= 10) { toast('O limite é de 10 imagens por mensagem.', 'error'); continue; }
+    if (state.files.reduce((total, entry) => total + (entry.size || 0), 0) + file.size > 40 * 1024 * 1024) { toast('O limite total é de 40 MB por mensagem.', 'error'); continue; }
     const dataUrl = await blobDataUrl(file).catch((error) => { toast(error.message, 'error'); return null; });
     if (!dataUrl) continue;
     const extension = file.name.split('.').pop().toLowerCase();

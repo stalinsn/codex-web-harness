@@ -16,9 +16,9 @@ const ATTACHMENT_BLOCK = /\[Arquivo anexado\]\s*\n([\s\S]*?)\n\[\/Arquivo anexad
 export function validateAttachments(body) {
   const images = body.images || [];
   const files = body.files || [];
-  if (!Array.isArray(images) || !Array.isArray(files) || images.length + files.length > limits.maxAttachments) throw httpError('Envie no máximo 8 anexos por mensagem.', 400);
+  if (!Array.isArray(images) || !Array.isArray(files) || images.length + files.length > limits.maxAttachments) throw httpError(`Envie no máximo ${limits.maxAttachments} anexos por mensagem.`, 400);
   const bytes = [...images, ...files].reduce((total, file) => total + Math.ceil(String(file?.data || '').length * 0.75), 0);
-  if (bytes > limits.maxAttachmentBytes + 16) throw httpError('O limite total é 24 MB por mensagem.', 413);
+  if (bytes > limits.maxAttachmentBytes + 16) throw httpError('O limite total é 40 MB por mensagem.', 413);
 }
 
 /** Store base64 images and return `localImage` input parts for the app-server. */
@@ -74,7 +74,7 @@ export async function serveImage(root, threadId, name, res) {
 }
 
 export async function saveFiles(root, threadId, files = []) {
-  if (!Array.isArray(files) || files.length > 8) throw failure('Envie no máximo 8 arquivos por mensagem.');
+  if (!Array.isArray(files) || files.length > limits.maxAttachments) throw failure(`Envie no máximo ${limits.maxAttachments} arquivos por mensagem.`);
   if (!/^[a-zA-Z0-9_-]{1,100}$/.test(threadId)) throw failure('Conversa inválida.');
   const decoded = files.map((file) => {
     if (!file || typeof file.data !== 'string' || file.data.length > 16 * 1024 * 1024 || !/^[A-Za-z0-9+/]*={0,2}$/.test(file.data)) throw failure('Arquivo inválido ou maior que 12 MB.');

@@ -610,7 +610,7 @@ class MainActivity : Activity() {
         // Composer
         val box = ui.column().apply { background = ui.shape(C.PANEL, 22, 1, C.LINE2); setPadding(dp(10), dp(6), dp(10), dp(8)) }
         composerBox = box
-        composerHint = ui.text("", 11f, C.TX3).apply { visibility = View.GONE; setPadding(dp(4), dp(4), 0, 0) }
+        composerHint = ui.text("", 11f, C.TX3).apply { visibility = View.GONE; setPadding(dp(4), dp(4), 0, 0); setOnClickListener { if (voiceStage == 3) stopRefine("Refinamento interrompido — texto mantido.") } }
         box.addView(composerHint)
         composer = PasteAwareEditText(this) { uris -> addAttachmentUris(uris) }.apply {
             hint = "Mensagem para o Codex…"; setHintTextColor(C.TX3); setTextColor(C.TX); textSize = 15f; background = null
@@ -675,6 +675,8 @@ class MainActivity : Activity() {
         composer.addTextChangedListener(object : android.text.TextWatcher {
             override fun afterTextChanged(s: android.text.Editable?) {
                 prefs.edit().putString(draftKey(), s?.toString() ?: "").apply()
+                // Editing (or sending) while the accurate pass runs stops it: the user's text wins.
+                if (voiceStage == 3 && s?.toString() != voiceLastComposite) stopRefine(null)
                 refreshSendState()
                 steer.visibility = if (running() && !s.isNullOrBlank() && canSteer()) View.VISIBLE else View.GONE
             }
@@ -728,7 +730,7 @@ class MainActivity : Activity() {
         liveDot.background = android.graphics.drawable.GradientDrawable().apply { shape = android.graphics.drawable.GradientDrawable.OVAL; setColor(if (busy) C.LAV else C.GREEN) }
         stopButton.visibility = if (busy) View.VISIBLE else View.GONE
         settingsChip.text = modelLabel(account())
-        if (::steerButton.isInitialized && ::composer.isInitialized) steerButton.visibility = if (busy && composer.text.isNotBlank() && canSteer()) View.VISIBLE else View.GONE
+        if (::steerButton.isInitialized && ::composer.isInitialized) steerButton.visibility = if (busy && (composer.text.isNotBlank() || attachments.isNotEmpty()) && canSteer()) View.VISIBLE else View.GONE
         val transcribing = transcribingThread == threadId
         composerHint.visibility = if (busy || transcribing || voice.recording || voiceHint.isNotEmpty()) View.VISIBLE else View.GONE
         composerHint.text = if (voiceHint.isNotEmpty()) voiceHint else if (voice.recording) "Gravando · toque em Parar e transcrever ao terminar" else if (transcribing) "Transcrevendo o áudio… aguarde" else "Em execução · Enviar coloca na fila; Orientar altera a execução atual"
@@ -1268,11 +1270,96 @@ class MainActivity : Activity() {
         card.addView(head)
         if (open) {
             card.addView(View(this).apply { setBackgroundColor(C.LINE) }, ui.lp(MATCH, 1))
-            val list = steps
-            list.forEachIndexed { index, step -> card.addView(stepRow(step, busy && index == list.lastIndex)) }
+            // Readable progress: thoughts and messages stay visible; consecutive actions (commands,
+            // file reads/edits, tools) collapse into one line that expands on tap.
+            val visible = steps.filterIndexed { i, step ->
+                // Drop repeated thoughts (the same reasoning is often recorded twice: partial + final).
+                !(step.str("type") == "reasoning" && i > 0 && reasoningText(steps[i - 1]) == reasoningText(step) && reasoningText(step).isNotBlank())
+            }
+            var group = mutableListOf<JSONObject>()
+            var groupIndex = 0
+            fun flush(isLast: Boolean) {
+                if (group.isEmpty()) return
+                card.addView(actionGroup(id, groupIndex++, group.toList(), busy && isLast))
+                group = mutableListOf()
+            }
+            visible.forEachIndexed { index, step ->
+                when (step.str("type")) {
+                    "reasoning" -> { flush(false); card.addView(thoughtRow(step)) }
+                    "agentMessage", "userMessage" -> { flush(false); card.addView(stepRow(step, false)) }
+                    else -> { group.add(step); if (index == visible.lastIndex) flush(true) }
+                }
+            }
+            flush(false)
             if (busy && steps.isEmpty()) card.addView(ui.text("Preparando…", 12.5f, C.TX3).apply { setPadding(dp(12), dp(10), dp(12), dp(12)) })
         }
         sink.addView(card, ui.lp(bottom = 12))
+    }
+
+    private val openGroups = HashSet<String>()
+
+    private fun reasoningText(item: JSONObject) = item.optJSONArray("summary").strings().joinToString(" ").trim().ifBlank { item.str("text").trim() }
+
+    /** A thought: light text with a small marker (no check box), kept readable but not loud. */
+    private fun thoughtRow(item: JSONObject): View {
+        val box = ui.row().apply { gravity = Gravity.TOP; setPadding(dp(14), dp(6), dp(12), dp(6)) }
+        box.addView(ui.text("💭", 12f), ui.lp(WRAP, WRAP, end = 8))
+        val text = reasoningText(item)
+        box.addView(ui.text(text.ifBlank { "Analisando…" }, 12.5f, C.TX2).apply { maxLines = 4; ellipsize = android.text.TextUtils.TruncateAt.END; setOnClickListener { maxLines = if (maxLines == 4) Int.MAX_VALUE else 4 } }, ui.lp(0, WRAP, 1f))
+        return box
+    }
+
+    /** Consecutive actions as one line ("✓ 6 ações · 4 leituras, 2 comandos ▾"); tap to see each one. */
+    private fun actionGroup(turnId: String, index: Int, items: List<JSONObject>, current: Boolean): View {
+        val key = "$turnId:$index"
+        val wrap = ui.column()
+        val kinds = items.groupingBy { actionKind(it) }.eachCount().entries.sortedByDescending { it.value }
+            .joinToString(", ") { (k, n) -> "$n ${if (n == 1) k.first else k.second}" }
+        val failed = items.count { it.str("status") in setOf("failed", "declined") || (it.has("exitCode") && it.optInt("exitCode", 0) != 0) }
+        val head = ui.row().apply { setPadding(dp(12), dp(8), dp(12), dp(8)) }
+        head.addView(ui.text(if (current) "●" else if (failed > 0) "!" else "✓", 11f, if (current) C.LAV else if (failed > 0) C.AMBER else C.GREEN, bold = true).apply {
+            gravity = Gravity.CENTER
+            background = ui.shape(if (current) 0xff1c1f3a.toInt() else if (failed > 0) 0xff2c2415.toInt() else 0xff11281e.toInt(), 7, 1, if (current) 0xff3d4383.toInt() else if (failed > 0) 0xff6b5420.toInt() else 0xff21513b.toInt())
+            if (current) pulse(this)
+        }, ui.lp(dp(22), dp(22), end = 10))
+        val texts = ui.column()
+        texts.addView(ui.text("${items.size} aç${if (items.size == 1) "ão" else "ões"} · $kinds${if (failed > 0) " · $failed com erro" else ""}", 13f, C.TX))
+        if (current) items.last().let { last -> texts.addView(ui.text(actionTitle(last), 11.5f, C.TX3).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END }, ui.lp(top = 2)) }
+        head.addView(texts, ui.lp(0, WRAP, 1f))
+        val arrow = ui.text(if (key in openGroups) "▴" else "▾", 12f, C.TX3)
+        head.addView(arrow)
+        val list = ui.column().apply { visibility = if (key in openGroups) View.VISIBLE else View.GONE; setPadding(dp(18), 0, 0, dp(4)) }
+        items.forEachIndexed { i, item -> list.addView(stepRow(item, current && i == items.lastIndex)) }
+        head.setOnClickListener {
+            val showing = list.visibility == View.VISIBLE
+            list.visibility = if (showing) View.GONE else View.VISIBLE
+            arrow.text = if (showing) "▾" else "▴"
+            if (showing) openGroups.remove(key) else openGroups.add(key)
+        }
+        wrap.addView(head); wrap.addView(list)
+        return wrap
+    }
+
+    private fun actionKind(item: JSONObject): Pair<String, String> = when (item.str("type")) {
+        "commandExecution" -> "comando" to "comandos"
+        "fileChange" -> "edição" to "edições"
+        "webSearch" -> "pesquisa" to "pesquisas"
+        "plan" -> "plano" to "planos"
+        "mcpToolCall" -> when {
+            item.str("tool").contains("read", true) || item.str("tool").equals("Read", true) -> "leitura" to "leituras"
+            item.str("tool").contains("edit", true) || item.str("tool").contains("write", true) -> "edição" to "edições"
+            item.str("tool").contains("search", true) || item.str("tool").contains("grep", true) || item.str("tool").contains("glob", true) -> "busca" to "buscas"
+            else -> "ferramenta" to "ferramentas"
+        }
+        else -> "ação" to "ações"
+    }
+
+    private fun actionTitle(item: JSONObject) = when (item.str("type")) {
+        "commandExecution" -> item.str("command").lines().firstOrNull().orEmpty()
+        "fileChange" -> "Alterou " + item.optJSONArray("changes").objects().joinToString(", ") { it.str("path").substringAfterLast('/') }
+        "webSearch" -> "Pesquisou: " + item.str("query")
+        "mcpToolCall" -> toolTitle(item.str("tool"))
+        else -> item.str("type")
     }
 
     private fun stepRow(item: JSONObject, current: Boolean): View {
@@ -1416,10 +1503,21 @@ class MainActivity : Activity() {
         }
     }
 
+    /** Guidance for the running answer — text AND attachments (images/files) go together. */
     private fun steer() {
         val text = composer.text.toString().trim()
-        if (text.isEmpty() || threadId.isEmpty()) return
-        request({ api.call("/api/threads/${enc(threadId)}/steer", obj("text" to text)) }) { composer.text.clear(); ui.toast("Orientação enviada à execução atual."); readHistory(silent = true) }
+        val sending = attachments.toList()
+        if ((text.isEmpty() && sending.isEmpty()) || threadId.isEmpty()) return
+        val body = obj("text" to text)
+        if (sending.isNotEmpty()) {
+            body.put("images", JSONArray(sending.filter { it.image }.map { obj("name" to it.name, "mime" to it.mime, "data" to it.data) }))
+            body.put("files", JSONArray(sending.filter { !it.image }.map { obj("name" to it.name, "mime" to it.mime, "data" to it.data) }))
+        }
+        request({ api.call("/api/threads/${enc(threadId)}/steer", body) }) {
+            composer.text.clear(); attachments.removeAll(sending); drawAttachments()
+            ui.toast(if (sending.isEmpty()) "Orientação enviada à execução atual." else "Orientação enviada com ${sending.size} anexo${if (sending.size > 1) "s" else ""}.")
+            readHistory(silent = true)
+        }
     }
 
     private fun interrupt() {
@@ -1810,7 +1908,10 @@ class MainActivity : Activity() {
         when (voiceStage) {
             1 -> if (text.isNotBlank() && previewText().isBlank()) putVoiceText(text) // the instant preview wins while recording
             2 -> if (data.optBoolean("finished") && pending == 0) {
-                val parsed = parseVoice(text)
+                // The instant preview (phone recognizer) is usually better than the quick server pass:
+                // keep it on screen until the accurate pass arrives, instead of swapping in the quick text.
+                val keepPreview = previewText().isNotBlank() && refining > 0 && prefs.getBoolean("voiceRefine", true)
+                val parsed = parseVoice(if (keepPreview) previewText() else text)
                 if (parsed.command != null) { putVoiceText(""); endServerVoice(); runVoiceCommand(parsed.command, parsed.text); closeVoiceSession(); return }
                 putVoiceText(parsed.text)
                 if (parsed.text.isBlank() && refining == 0) { endServerVoice(); closeVoiceSession(); ui.toast("Não identifiquei fala. Tente de novo."); return }
@@ -1821,7 +1922,7 @@ class MainActivity : Activity() {
                 voiceStage = 3; voiceStageSince = System.currentTimeMillis()
                 setFinishing(false); setShimmer(true)
                 listenBar.visibility = View.GONE; composerRow.visibility = View.VISIBLE; window.decorView.keepScreenOn = false
-                voiceHint = if (voiceAutoSendPending) "✨ Refinando o texto antes de enviar… toque em Enviar para mandar já" else "✨ Refinando o texto com o modelo preciso…"
+                voiceHint = if (voiceAutoSendPending) "✨ Refinando antes de enviar… toque aqui ou em Enviar para mandar como está" else "✨ Refinando com o modelo preciso… toque aqui para manter o texto atual"
                 updateLive()
             }
             3 -> if (refining == 0) finalizeServerVoice(text)
@@ -1839,6 +1940,15 @@ class MainActivity : Activity() {
         endServerVoice()
         if (send && ::composer.isInitialized && draftKey() == key && composer.text.isNotBlank()) { sentByVoice = threadId.ifEmpty { "new" }; haptic(); submit() }
         else if (refined != null && !voiceEdited) ui.toast("Texto refinado.")
+    }
+
+    /** Stops the accurate pass and keeps whatever is in the composer. */
+    private fun stopRefine(message: String?) {
+        if (voiceStage != 3) return
+        val send = voiceAutoSendPending && message != null
+        closeVoiceSession(); endServerVoice()
+        message?.let { ui.toast(it) }
+        if (send && ::composer.isInitialized && composer.text.isNotBlank()) { sentByVoice = threadId.ifEmpty { "new" }; submit() }
     }
 
     private fun closeVoiceSession() {
@@ -2341,7 +2451,7 @@ class MainActivity : Activity() {
 
     private fun attachMenu() {
         ui.sheet("Adicionar à mensagem") { body, dialog ->
-            body.addView(ui.text("Escolha até 8 fotos ou arquivos, com 24 MB no total.", 12.5f, C.TX2), ui.lp(bottom = 12))
+            body.addView(ui.text("Escolha até 12 fotos ou arquivos (até 10 imagens), com 40 MB no total.", 12.5f, C.TX2), ui.lp(bottom = 12))
             menuOption(body, "✦ Gerar imagem (IA local)", "Rascunho de ícone ou ilustração; depois toque em Anexar à mensagem") { dialog.dismiss(); generateImageSheet() }
             fun choose(images: Boolean) {
                 dialog.dismiss()
@@ -2379,12 +2489,12 @@ class MainActivity : Activity() {
         worker.execute {
             val added = mutableListOf<Attachment>(); var problem = ""
             for (uri in uris) {
-                if (attachments.size + added.size >= 8) { problem = "Máximo de 8 anexos por mensagem."; break }
+                if (attachments.size + added.size >= 12) { problem = "Máximo de 12 anexos por mensagem."; break }
                 runCatching { readAttachment(uri) }.onSuccess { added += it }.onFailure { problem = it.message ?: "Não consegui ler um arquivo." }
             }
             runOnUiThread {
                 val total = (attachments + added).sumOf { it.size }
-                if (total > 24L * 1024 * 1024) ui.toast("O limite é 24 MB por mensagem.")
+                if (total > 40L * 1024 * 1024) ui.toast("O limite é 40 MB por mensagem.")
                 else { attachments += added; drawAttachments() }
                 if (problem.isNotEmpty()) ui.toast(problem)
             }
@@ -2777,7 +2887,7 @@ class MainActivity : Activity() {
             runOnUiThread {
                 outcome.onFailure { ui.toast("Não consegui baixar a imagem: ${it.message}") }
                 outcome.onSuccess { bytes ->
-                    if (attachments.size >= 8) { ui.toast("Limite de 8 anexos por mensagem."); return@onSuccess }
+                    if (attachments.size >= 12) { ui.toast("Limite de 12 anexos por mensagem."); return@onSuccess }
                     attachments += Attachment(name.substringBeforeLast('.') + ".png", "image/png", android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP), true, bytes.size.toLong())
                     if (tab == TAB_CHAT && ::attachmentStrip.isInitialized) drawAttachments()
                     ui.toast("Imagem anexada à próxima mensagem.")

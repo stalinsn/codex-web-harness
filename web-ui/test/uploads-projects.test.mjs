@@ -25,8 +25,8 @@ test('cleanup never deletes outside the thread folder', async () => {
 });
 
 test('attachment limits', () => {
-  assert.throws(() => validateAttachments({ files: Array(9).fill({ data: '' }) }), /8 anexos/);
-  assert.throws(() => validateAttachments({ files: [{ data: 'A'.repeat(33 * 1024 * 1024) }] }), /24 MB/);
+  assert.throws(() => validateAttachments({ files: Array(13).fill({ data: '' }) }), /12 anexos/);
+  assert.throws(() => validateAttachments({ files: [{ data: 'A'.repeat(55 * 1024 * 1024) }] }), /40 MB/);
 });
 
 test('project lookup prefers the most specific folder and respects path boundaries', () => {

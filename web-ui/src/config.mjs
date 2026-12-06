@@ -32,13 +32,13 @@ export const config = Object.freeze({
 });
 
 export const limits = Object.freeze({
-  maxBody: 48 * 1024 * 1024,
+  maxBody: 72 * 1024 * 1024,
   maxAuthBody: 16 * 1024,
   maxVoiceBody: 17 * 1024 * 1024,
   maxImage: 8 * 1024 * 1024,
-  maxImages: 4,
-  maxAttachments: 8,
-  maxAttachmentBytes: 24 * 1024 * 1024,
+  maxImages: 10,
+  maxAttachments: 12,
+  maxAttachmentBytes: 40 * 1024 * 1024,
 });
 
 // Codex app-server section id used to pin conversations (shared with the client).
