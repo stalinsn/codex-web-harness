@@ -133,3 +133,80 @@ test('codex usage windows keep the 5 h and weekly limits apart', async () => {
   assert.deepEqual(windows, { five_hour: { percent: 13, resetsAt: 100, minutes: 300 }, seven_day: { percent: 19, resetsAt: 200, minutes: 10080 } });
   assert.deepEqual(codexWindows(null), {});
 });
+
+test('limite de uma janela permanece válido até a renovação e usa a janela correta', async () => {
+  const { AccountService } = await import('../src/accounts/service.mjs');
+  const now = Date.now();
+  const state = { loggedIn: true, percent: 2, percentAt: now - 40 * 60_000, resetsAt: Math.floor(now / 1000) + 60, usageWindows: { five_hour: { percent: 99, resetsAt: Math.floor(now / 1000) + 3600 }, seven_day: { percent: 35, resetsAt: Math.floor(now / 1000) + 86400 } } };
+  const service = new AccountService({ registry: { stateOf: () => state, rotation: { switchAtPercent: 98, proactiveHandoff: true } }, primaryCodex: { codexHome: '/mock', subscribe() {} }, emit() {} });
+  const account = { id: 'claude-1', provider: 'claude-code', enabled: true };
+  const result = service.availability(account, now);
+  assert.equal(result.ok, false);
+  assert.equal(result.usageLimited, true);
+  assert.equal(result.reason, 'Uso em 99%');
+  assert.equal(result.until, state.usageWindows.five_hour.resetsAt * 1000);
+  service.registry.rotation.proactiveHandoff = false;
+  assert.equal(service.availability(account, now).ok, true);
+  service.registry.rotation.proactiveHandoff = true;
+  state.usageWindows.five_hour.resetsAt = Math.floor(now / 1000) - 1;
+  assert.equal(service.availability(account, now).ok, true);
+});
+
+test('troca proativa do Claude pede passagem uma única vez e exige destino disponível', async () => {
+  const { requestProactiveHandoff, PROACTIVE_HANDOFF_MARKER } = await import('../src/accounts/service.mjs');
+  const registry = { rotation: { proactiveHandoff: true, autoContinue: true, switchAtPercent: 98, order: ['claude-1', 'codex'] } };
+  const messages = [];
+  const controls = { steer: (text) => { messages.push(text); return true; } };
+  const base = { event: { type: 'usage', percent: 10, windows: { five_hour: { percent: 10 }, seven_day: { percent: 99 } } }, account: { id: 'claude-1', provider: 'claude-code' }, controls, registry };
+  assert.equal(requestProactiveHandoff({ ...base, pick: () => null }), false);
+  assert.equal(requestProactiveHandoff({ ...base, pick: () => ({ id: 'codex' }) }), true);
+  assert.equal(requestProactiveHandoff({ ...base, pick: () => ({ id: 'codex' }) }), false);
+  assert.equal(messages.length, 1);
+  assert.ok(messages[0].includes(PROACTIVE_HANDOFF_MARKER));
+  assert.equal(controls.proactivePercent, 99);
+});
+
+
+test('a rotação segue a conta seguinte e retorna ao início da fila', async () => {
+  const { rotationAfter } = await import('../src/accounts/registry.mjs');
+  const order = ['claude-1', 'codex', 'google-1'];
+  assert.deepEqual(rotationAfter(order, 'claude-1'), ['codex', 'google-1']);
+  assert.deepEqual(rotationAfter(order, 'codex'), ['google-1', 'claude-1']);
+  assert.deepEqual(rotationAfter(order, 'google-1'), ['claude-1', 'codex']);
+  assert.deepEqual(rotationAfter(order, 'ausente'), order);
+});
+
+test('fluxo streaming envia pedido de passagem ao atingir o limite e recebe confirmação', async () => {
+  const { mkdtemp, writeFile } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { AccountService, PROACTIVE_HANDOFF_MARKER } = await import('../src/accounts/service.mjs');
+  const dir = await mkdtemp(join(tmpdir(), 'fake-claude-handoff-'));
+  const bin = join(dir, 'claude-fake');
+  await writeFile(bin, `#!/usr/bin/env node
+const readline = require('node:readline');
+let lines = 0;
+readline.createInterface({ input: process.stdin }).on('line', (line) => {
+  lines++;
+  console.log(JSON.stringify({type:'user',isReplay:true}));
+  if (lines === 1) console.log(JSON.stringify({type:'rate_limit_event',rate_limit_info:{status:'allowed',rateLimitType:'five_hour',utilization:0.99,resetsAt:Math.floor(Date.now()/1000)+3600}}));
+  else {
+    const input = JSON.parse(line);
+    if (!input.message.content.includes('[HARNESS_HANDOFF_READY]')) process.exit(3);
+    const text = 'Resumo de passagem. [HARNESS_HANDOFF_READY]';
+    console.log(JSON.stringify({type:'assistant',message:{id:'answer',content:[{type:'text',text}]}}));
+    console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,result:text}));
+  }
+});
+`, { mode: 0o700 });
+  const first = { id: 'claude-stream-test', provider: 'claude-code', enabled: true, dir, bin, model: '', effort: '' };
+  const next = { id: 'codex', provider: 'codex', enabled: true, primary: true };
+  const states = { [first.id]: { segments: 0 }, codex: { loggedIn: true } };
+  const registry = { rotation: { order: [first.id, next.id], proactiveHandoff: true, autoContinue: true, switchAtPercent: 98 }, get: (id) => [first, next].find((a) => a.id === id), stateOf: (id) => states[id], saveState: async () => {} };
+  const service = new AccountService({ registry, primaryCodex: { codexHome: '/fake', subscribe() {} }, emit() {} });
+  const controls = {};
+  const outcome = await service.runSegment(first, { taskId: 'stream-test', prompt: 'Fazer tarefa', cwd: dir, controls, onEvent() {}, timeoutMs: 5000 });
+  assert.equal(outcome.status, 'completed');
+  assert.ok(outcome.text.endsWith(PROACTIVE_HANDOFF_MARKER));
+  assert.equal(controls.proactiveRequested, true);
+});

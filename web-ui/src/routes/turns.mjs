@@ -2,6 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import { ACCESS_MODES, accessParams } from '../codex/access-mode.mjs';
 import { config } from '../config.mjs';
+import { rotationAfter } from '../accounts/registry.mjs';
 import { fail, json, readBody } from '../http/respond.mjs';
 import { attachThreadToProject, findProjectForCwd, getProjects, validateCwd } from '../projects.mjs';
 import { isLocalThread } from '../threads/local-store.mjs';
@@ -68,6 +69,19 @@ async function sendLocalTurn(res, body, { providerChat, codex }) {
   return json(res, 202, result.queued ? result : { threadId, turn: { id: result.turnId } });
 }
 
+// A new conversation has no thread yet; route a quota-blocked selection before deciding
+// between a native Codex thread and a harness-held conversation.
+export function routeNewTurnAccount(body, accounts) {
+  if (body.threadId || !body.accountId || !accounts.registry.rotation.autoContinue) return body;
+  const requested = accounts.registry.get(body.accountId);
+  if (!requested || !accounts.availability(requested).usageLimited) return body;
+  const next = accounts.pick(rotationAfter(accounts.registry.rotation.order, requested.id), { exclude: [requested.id] });
+  if (!next) return body;
+  const routed = { ...body, accountId: next.id };
+  delete routed.model; delete routed.effort;
+  return routed;
+}
+
 export function registerTurnRoutes(router, { codex, events, providerChat, accounts }) {
   router.post(/^\/api\/threads\/([a-zA-Z0-9_-]{1,100})\/steer$/, async ({ req, res, params: [threadId] }) => {
     const body = await readBody(req);
@@ -88,7 +102,7 @@ export function registerTurnRoutes(router, { codex, events, providerChat, accoun
   });
 
   router.post('/api/turn', async ({ req, res }) => {
-    const body = await readBody(req);
+    const body = routeNewTurnAccount(await readBody(req), accounts);
     const accountId = typeof body.accountId === 'string' ? body.accountId : '';
     if (isLocalThread(body.threadId) || (accountId && accountId !== 'codex')) return sendLocalTurn(res, body, { providerChat, codex });
     const accessMode = body.accessMode == null ? '' : String(body.accessMode);

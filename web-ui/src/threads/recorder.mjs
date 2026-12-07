@@ -126,7 +126,7 @@ export class TurnRecorder {
     let item = id && this.items.get(id);
     if (!item) {
       id = this.#nextId('msg');
-      item = { type: 'agentMessage', id, text: '', phase: 'commentary' };
+      item = { type: 'agentMessage', id, text: '', phase: 'commentary', createdAt: nowSeconds() };
       this.keys.set(mapKey, id);
       this.items.set(id, item);
       this.#notify('item/started', { turnId: this.turnId, item: { ...item } });
@@ -185,6 +185,14 @@ export class TurnRecorder {
     else if (item.type === 'fileChange') item.status = isError ? 'failed' : 'completed';
     else if (item.type === 'mcpToolCall') Object.assign(item, { status: isError ? 'failed' : 'completed', ...(isError ? { error: text } : { result: text }) });
     this.#notify('item/completed', { turnId: this.turnId, item: { ...item } });
+    await this.#saveItem(item);
+  }
+
+  /** Remove the internal handoff sentinel from the persisted final message. */
+  async stripFinalSuffix(suffix) {
+    const item = this.lastAgentItem && this.items.get(this.lastAgentItem);
+    if (!item || typeof item.text !== 'string' || !item.text.trimEnd().endsWith(suffix)) return;
+    item.text = item.text.trimEnd().slice(0, -suffix.length).trimEnd();
     await this.#saveItem(item);
   }
 

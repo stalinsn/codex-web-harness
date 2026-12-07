@@ -25,6 +25,8 @@ fun JSONArray?.objects() = if (this == null) emptyList() else (0 until length())
 fun JSONArray?.strings() = if (this == null) emptyList() else (0 until length()).mapNotNull { opt(it)?.toString() }
 fun JSONObject.str(key: String) = if (isNull(key)) "" else optString(key)
 
+class HarnessHttpError(val status: Int, message: String) : IllegalStateException(message)
+
 class SessionExpired : Exception("Sua sessão expirou. Entre novamente.")
 
 /** HTTPS client for the Harness API. The session cookie is kept encrypted with an Android Keystore key. */
@@ -166,7 +168,7 @@ class HarnessApi(context: Context) {
                 clear()
                 throw SessionExpired()
             }
-            if (status !in 200..299) error(json?.str("error")?.ifBlank { null } ?: "Servidor respondeu HTTP $status.")
+            if (status !in 200..299) throw HarnessHttpError(status, json?.str("error")?.ifBlank { null } ?: "Servidor respondeu HTTP $status.")
             if (path == "/api/auth/login/verify") {
                 val value = conn.headerFields.entries.filter { it.key.equals("Set-Cookie", true) }
                     .flatMap { it.value }.map { it.substringBefore(';') }

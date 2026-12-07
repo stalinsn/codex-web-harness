@@ -9,6 +9,13 @@ import { httpError } from '../http/respond.mjs';
 import { PROVIDERS } from './providers.mjs';
 
 export const PRIMARY_ID = 'codex';
+
+/** Visit the rotation after the current account, wrapping around once. */
+export function rotationAfter(order, currentId) {
+  const ids = Array.isArray(order) ? order : [];
+  const index = ids.indexOf(currentId);
+  return index < 0 ? [...ids] : [...ids.slice(index + 1), ...ids.slice(0, index)];
+}
 const RESERVED_IDS = new Set([PRIMARY_ID, 'rotation']);
 const ACCOUNT_ID = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const DEFAULT_ROTATION = { order: [PRIMARY_ID], switchAtPercent: 95, proactiveHandoff: true, autoContinue: true, defaultCooldownMinutes: 60 };

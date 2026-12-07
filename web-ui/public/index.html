@@ -184,6 +184,19 @@
             <div class="queue-header"><strong>Na fila</strong><span id="queueCount"></span></div>
             <div class="queue-list" id="queueList"></div>
           </section>
+          <section class="conversation-voice" id="conversationVoiceBar" aria-label="Conversa por voz" hidden>
+            <div class="conversation-voice-active" id="conversationVoiceActive" hidden>
+              <div class="cv-head"><span class="cv-title">✦ Conversa por voz</span><span class="cv-pill" id="conversationVoiceTitle"></span><button type="button" class="cv-pill cv-link" id="conversationVoiceType">⌨ Digitar</button></div>
+              <canvas id="conversationVoiceWave" aria-hidden="true"></canvas>
+              <strong id="conversationVoiceStatus" role="status" aria-live="polite"></strong>
+              <p id="conversationVoiceCaption" hidden></p>
+              <div class="cv-actions">
+                <div class="cv-control"><button type="button" id="conversationVoicePause" aria-label="Pausar microfone">❚❚</button><span id="conversationVoicePauseLabel">Pausar</span></div>
+                <div class="cv-control"><button type="button" class="cv-main" id="conversationVoiceSend" aria-label="Enviar agora">↑</button><button type="button" class="cv-main" id="conversationVoiceSpeak" aria-label="Interromper" hidden>■</button><span id="conversationVoiceMainLabel">Enviar agora</span></div>
+                <div class="cv-control"><button type="button" class="cv-end" id="conversationVoiceEnd" aria-label="Encerrar">✕</button><span>Encerrar</span></div>
+              </div>
+            </div>
+          </section>
           <form class="composer" id="composerForm">
             <div class="composer-topline"><span id="composerHint" role="status">Escreva ou grave sua mensagem</span><div class="composer-actions"><button type="button" class="steer-button hidden" id="steerButton"><span class="icon" data-icon="bolt"></span>Orientar agora</button><button type="button" class="stop-turn hidden" id="stopTurn"><span class="icon" data-icon="stop"></span><span class="stop-button-label">Parar</span></button></div></div>
             <section class="voice-panel" id="voicePanel" aria-label="Mensagem de voz" hidden>
@@ -192,31 +205,38 @@
               <div class="voice-panel-actions"><button type="button" id="transcribeAudio" class="voice-review-action" hidden>Transcrever para revisar</button><button type="button" id="discardAudio" class="voice-review-discard" aria-label="Descartar gravação">Descartar</button></div>
               <p id="voiceError" class="voice-error" role="alert" hidden></p>
             </section>
-            <textarea id="messageInput" rows="2" placeholder="Escreva uma mensagem ou grave um áudio…" aria-label="Mensagem para o Codex" enterkeyhint="enter"></textarea>
-            <div class="composer-toolbar">
-              <div class="composer-tools">
-                <button type="button" class="composer-tool" id="attachImage" title="Anexar arquivos" aria-label="Anexar arquivos"><span class="icon" data-icon="paperclip"></span><span>Anexar</span></button>
-                <button type="button" class="composer-tool" id="attachGallery" title="Escolher fotos na galeria" aria-label="Escolher fotos na galeria"><span class="icon" data-icon="image"></span><span>Fotos</span></button>
-                <button type="button" class="composer-tool voice-input" id="voiceInput" title="Gravar áudio" aria-label="Gravar áudio"><span class="icon" data-icon="microphone"></span><span id="voiceButtonLabel">Gravar</span></button>
-                <details class="composer-options" id="composerOptions">
-                  <summary class="composer-options-trigger" id="composerOptionsToggle" aria-expanded="false" aria-controls="composerOptionsPanel" aria-label="Abrir configurações da mensagem"><span class="icon" data-icon="sliders"></span><span class="composer-options-label">Ajustes</span><span class="composer-options-value" id="composerOptionsSummary"></span></summary>
-                  <div class="composer-options-panel" id="composerOptionsPanel" role="region" aria-label="Configurações da mensagem">
-                    <div class="composer-settings">
-                      <button type="button" class="cwd-control" id="cwdControl" title="Pasta de trabalho"><span class="icon" data-icon="folder"></span><span id="cwdLabel">/home/codex</span><span class="icon" data-icon="chevron"></span></button>
-                      <div class="select-wrap account-wrap"><span class="select-label">Conta</span><select id="accountSelect" aria-label="Conta para a próxima mensagem"><option value="codex">Codex</option></select></div>
-                      <div class="select-wrap model-wrap"><span class="select-label">Modelo</span><select id="modelSelect" aria-label="Modelo para a próxima mensagem"><option>Carregando…</option></select></div>
-                      <div class="select-wrap effort-wrap"><span class="select-label">Esforço</span><select id="effortSelect" aria-label="Esforço para a próxima mensagem"></select></div>
-                      <div class="select-wrap permission-wrap" id="permissionModeControl"><span class="select-label">Permissões</span><select id="accessModeSelect" aria-label="Modo de desenvolvimento desta conversa"><option value="manual" title="Codex pede aprovação quando necessário.">Pedir aprovação</option><option value="automatic" title="Codex executa comandos e altera arquivos sem interromper para pedir aprovação.">Automático</option></select></div>
-                    </div>
-                    <p class="access-mode-note" id="accessModeNote" role="status" aria-live="polite"></p>
-                    <p class="model-compatibility-note hidden" id="modelCompatibilityNote" role="status" aria-live="polite"></p>
+            <div class="composer-writing-row">
+              <div class="composer-writing">
+                <textarea id="messageInput" rows="1" placeholder="Escreva uma mensagem ou grave um áudio…" aria-label="Mensagem para o Codex" enterkeyhint="enter"></textarea>
+                <div class="composer-toolbar">
+                  <div class="composer-tools">
+                    <button type="button" class="composer-tool" id="attachImage" title="Anexar arquivos" aria-label="Anexar arquivos"><span class="icon" data-icon="paperclip"></span><span>Anexar</span></button>
+                    <button type="button" class="composer-tool" id="attachGallery" title="Escolher fotos na galeria" aria-label="Escolher fotos na galeria"><span class="icon" data-icon="image"></span><span>Fotos</span></button>
+                    <button type="button" class="composer-tool" id="conversationVoiceStart" aria-label="Conversar por voz" title="Conversar por voz"><span class="cv-star" aria-hidden="true">✦</span><span>Conversar</span></button>
+                    <button type="button" class="composer-tool voice-input" id="voiceInput" title="Gravar áudio" aria-label="Gravar áudio"><span class="icon" data-icon="microphone"></span><span id="voiceButtonLabel">Gravar</span></button>
+                    <details class="composer-options" id="composerOptions">
+                      <summary class="composer-options-trigger" id="composerOptionsToggle" aria-expanded="false" aria-controls="composerOptionsPanel" aria-label="Abrir configurações da mensagem"><span class="icon" data-icon="sliders"></span><span class="composer-options-label">Ajustes</span><span class="composer-options-value" id="composerOptionsSummary"></span></summary>
+                      <div class="composer-options-panel" id="composerOptionsPanel" role="region" aria-label="Configurações da mensagem">
+                        <div class="composer-settings">
+                          <button type="button" class="cwd-control" id="cwdControl" title="Pasta de trabalho"><span class="icon" data-icon="folder"></span><span id="cwdLabel">/home/codex</span><span class="icon" data-icon="chevron"></span></button>
+                          <div class="select-wrap account-wrap"><span class="select-label">Conta</span><select id="accountSelect" aria-label="Conta para a próxima mensagem"><option value="codex">Codex</option></select></div>
+                          <div class="select-wrap model-wrap"><span class="select-label">Modelo</span><select id="modelSelect" aria-label="Modelo para a próxima mensagem"><option>Carregando…</option></select></div>
+                          <div class="select-wrap effort-wrap"><span class="select-label">Esforço</span><select id="effortSelect" aria-label="Esforço para a próxima mensagem"></select></div>
+                          <div class="select-wrap permission-wrap" id="permissionModeControl"><span class="select-label">Permissões</span><select id="accessModeSelect" aria-label="Modo de desenvolvimento desta conversa"><option value="manual" title="Codex pede aprovação quando necessário.">Pedir aprovação</option><option value="automatic" title="Codex executa comandos e altera arquivos sem interromper para pedir aprovação.">Automático</option></select></div>
+                        </div>
+                        <p class="access-mode-note" id="accessModeNote" role="status" aria-live="polite"></p>
+                        <p class="model-compatibility-note hidden" id="modelCompatibilityNote" role="status" aria-live="polite"></p>
+                      </div>
+                    </details>
+                    <input type="file" id="imageInput" multiple hidden />
+                    <input type="file" id="galleryInput" accept="image/*" multiple hidden />
+                    <input type="file" id="audioInput" accept="audio/*,.m4a,.mp3,.wav,.webm,.ogg" hidden />
                   </div>
-                </details>
-                <input type="file" id="imageInput" multiple hidden />
-                <input type="file" id="galleryInput" accept="image/*" multiple hidden />
-                <input type="file" id="audioInput" accept="audio/*,.m4a,.mp3,.wav,.webm,.ogg" hidden />
+                  <div class="composer-send-controls">
+                <button class="send-button" id="sendButton" type="submit" aria-label="Enviar mensagem"><span id="sendLabel">Enviar</span><span class="icon" data-icon="arrow-up"></span></button>
               </div>
-              <button class="send-button" id="sendButton" type="submit" aria-label="Enviar mensagem"><span id="sendLabel">Enviar</span><span class="icon" data-icon="arrow-up"></span></button>
+                </div>
+              </div>
             </div>
           </form>
           <p class="composer-footnote" id="composerFootnote">Grave, transcreva e revise antes de enviar.</p>

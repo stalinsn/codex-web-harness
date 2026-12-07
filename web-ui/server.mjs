@@ -1,3 +1,4 @@
+import { synthesizeHandoff } from './src/local/handoff.mjs';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 // Codex Web Harness entry point.
@@ -45,6 +46,9 @@ localTools = await new LocalTools({ emit }).load();
 setVoicePolisher((text) => localTools.cleanTranscript(text), () => { if (localTools.enabled('assistant') && localTools.enabled('voiceCleanup')) localTools.llm.warm('fast'); });
 localTools.skills = new SkillsLibrary({ tools: localTools, accounts });
 providerChat.skillsIndex = () => localTools.skills.promptIndex();
+providerChat.threadSummary = (threadId) => localTools.summaryOf(threadId);
+providerChat.threadDigest = (threadId) => localTools.digest.get(threadId);
+providerChat.synthesizeHistory = (_threadId, history) => synthesizeHandoff(localTools, history);
 localTools.skills.sync().catch((failure) => console.error('Não foi possível sincronizar as skills:', failure.message));
 setTimeout(() => localTools.skills.reviewPending().catch(() => {}), 90_000).unref();
 // Conversation source for summaries: harness-held threads from the local store, the rest from Codex.

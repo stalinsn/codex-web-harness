@@ -225,6 +225,7 @@ function showThreadLoadError(threadId, error) {
 export async function openThread(threadId) {
   threadId = canonicalThreadId(threadId, state.threads);
   if (!threadId || state.loadingThreadId === threadId) return;
+  document.dispatchEvent(new CustomEvent('harness-conversation-change', { detail: threadId }));
   if (state.historyThreadId && state.historyThreadId !== threadId) {
     state.historyThreadId = '';
     state.historyTurns = [];
@@ -281,6 +282,7 @@ export async function openThread(threadId) {
 }
 
 export function newChat() {
+  document.dispatchEvent(new CustomEvent('harness-conversation-change'));
   state.followLatest = true;
   state.draftQueueGroupId = randomKey();
   localStorage.setItem('codex-draft-queue-group', state.draftQueueGroupId);

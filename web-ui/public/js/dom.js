@@ -36,6 +36,8 @@ export const icons = {
   rename: '<path d="m15 4 5 5M4 20l5-1L20 8a2 2 0 0 0-5-5L4 14z"/>',
   trash: '<path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7"/>',
   microphone: '<rect x="9" y="2.5" width="6" height="12" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V22m-4 0h8"/>',
+  wave: '<path d="M3 12h2m3-5v10m4-13v16m4-11v6m4-3h1"/>',
+  spellcheck: '<path d="m4 16 4-11 4 11M5.5 12h5"/><path d="m13 15 3 3 5-7"/>',
   stop: '<rect x="6" y="6" width="12" height="12" rx="2"/>',
 };
 

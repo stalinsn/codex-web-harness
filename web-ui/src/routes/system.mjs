@@ -7,13 +7,15 @@ import { json, readBody } from '../http/respond.mjs';
 import { getProjects } from '../projects.mjs';
 import { mergeThreads } from './threads.mjs';
 import { subagentThreadIds } from '../threads/codex-sessions.mjs';
-import { addVoiceChunk, cancelTranscription, closeVoiceSession, createVoiceSession, finishVoiceSession, getTranscription, getVoiceSession, startTranscription, voiceStatus } from '../voice/transcription.mjs';
+import { addVoiceChunk, cancelTranscription, closeVoiceSession, createVoiceSession, finishVoiceSession, getTranscription, getVoiceSession, startTranscription, voiceEngines, voiceStatus, warmVoice } from '../voice/transcription.mjs';
 
 const JOB_ID = /^\/api\/voice\/transcriptions\/([a-f0-9-]{36})$/;
 const SESSION = (suffix = '') => new RegExp(`^/api/voice/sessions/([a-f0-9-]{36})${suffix}$`);
 
 export function registerSystemRoutes(router, { codex, localThreads }) {
   router.get('/api/voice', async ({ res }) => json(res, 200, await voiceStatus()));
+  router.get('/api/voice/engines', ({ res }) => json(res, 200, voiceEngines()));
+  router.post('/api/voice/warm', ({ res }) => { warmVoice(); return json(res, 202, voiceEngines()); });
   router.post('/api/voice/transcriptions', async ({ req, res }) => json(res, 202, await startTranscription(await readBody(req, limits.maxVoiceBody))));
   router.get(JOB_ID, ({ res, params: [id] }) => json(res, 200, getTranscription(id)));
   router.delete(JOB_ID, ({ res, params: [id] }) => json(res, 200, cancelTranscription(id)));

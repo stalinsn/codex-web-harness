@@ -25,12 +25,13 @@ private const val TAB_CHAT = 0
 private const val TAB_PROJECTS = 1
 private const val TAB_TASKS = 2
 private const val TAB_OVERVIEW = 3
-private val TOOL_TYPES = setOf("commandExecution", "fileChange", "webSearch", "mcpToolCall", "collabToolCall", "subAgentActivity", "plan", "reasoning")
+private val TOOL_TYPES = setOf("commandExecution", "fileChange", "webSearch", "mcpToolCall", "collabToolCall", "subAgentActivity", "plan")
 
 private const val PICK_IMAGES = 41
 private const val PICK_FILES = 42
 private const val ASK_MIC = 43
 private const val ASK_MIC_LIVE = 46
+private const val ASK_MIC_CONVERSATION = 163
 private const val ASK_NOTIFY = 44
 private const val DICTATE_PHONE = 44
 
@@ -171,7 +172,7 @@ class MainActivity : Activity() {
             }
         })
     }
-    override fun onStop() { clock.removeCallbacks(poll); stopLive(); if (voiceActive()) cancelVoice(); super.onStop() }
+    override fun onStop() { stopVoiceConversation(); clock.removeCallbacks(poll); stopLive(); if (voiceActive()) cancelVoice(); super.onStop() }
     override fun onDestroy() { stopNatural(); tts?.shutdown(); recognizer?.destroy(); streamer?.cancel(); voiceUpload.shutdownNow(); voice.stopQuietly(); updater.release(); worker.shutdownNow(); super.onDestroy() }
     override fun onPause() {
         NotifyService.appVisible = false
@@ -257,7 +258,7 @@ class MainActivity : Activity() {
         prefs.edit().putString("titles", stored.toString()).apply()
     }
 
-    override fun onResume() { super.onResume(); NotifyService.appVisible = true; NotifyService.visibleThread = if (tab == TAB_CHAT) threadId else "" }
+    override fun onResume() { super.onResume(); NotifyService.appVisible = true; pollEngines(); NotifyService.visibleThread = if (tab == TAB_CHAT) threadId else "" }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
@@ -397,6 +398,7 @@ class MainActivity : Activity() {
     // ───────────────────────── Login ─────────────────────────
 
     private fun login(message: String = "", challenge: String = "", hint: String = "") {
+        stopVoiceConversation()
         epoch++; tab = -1
         val (_, form) = entryScaffold(if (challenge.isEmpty()) "Entre com sua senha do Web Harness" else "Enviamos um código para $hint")
         val input = ui.field(if (challenge.isEmpty()) "Digite sua senha" else "Código do e-mail").apply {
@@ -484,6 +486,8 @@ class MainActivity : Activity() {
     }
 
     private fun show(target: Int) {
+        conversationPermissionKey = null
+        if (target != TAB_CHAT || voiceConversation?.draft != draftKey()) stopVoiceConversation()
         epoch++; tab = target; historyPending = false; pollCount = 0
         NotifyService.visibleThread = if (target == TAB_CHAT) threadId else ""
         content.removeAllViews()
@@ -515,16 +519,19 @@ class MainActivity : Activity() {
     /** True while the reader is at the end: new content, images and the keyboard keep it pinned there. */
     private var followLatest = true
     private var unseenNew = false
+    private var expansionRevision = 0
     private lateinit var jumpButton: TextView
     private fun scrollToLatest(smooth: Boolean = false) {
         if (!::scroll.isInitialized) return
+        expansionRevision++
+        history.setPadding(history.paddingLeft, history.paddingTop, history.paddingRight, dp(16))
         followLatest = true; unseenNew = false; updateJump()
         scroll.post { val y = (history.height - scroll.height).coerceAtLeast(0); if (smooth) scroll.smoothScrollTo(0, y) else scroll.scrollTo(0, y) }
     }
     private fun updateJump() {
         if (!::jumpButton.isInitialized) return
         val far = ::scroll.isInitialized && history.height - (scroll.scrollY + scroll.height) > dp(160)
-        jumpButton.visibility = if (far || unseenNew && !followLatest) View.VISIBLE else View.GONE
+        jumpButton.visibility = if (far || !followLatest && (unseenNew || history.paddingBottom > dp(16))) View.VISIBLE else View.GONE
         jumpButton.text = if (unseenNew && !followLatest) "↓  Novas mensagens" else "↓"
         jumpButton.layoutParams = (jumpButton.layoutParams as FrameLayout.LayoutParams).apply { width = if (unseenNew && !followLatest) WRAP else dp(44) }
         jumpButton.setPadding(if (unseenNew && !followLatest) dp(16) else 0, 0, if (unseenNew && !followLatest) dp(16) else 0, 0)
@@ -593,11 +600,11 @@ class MainActivity : Activity() {
         scroll.setOnTouchListener { _, e -> touching = e.actionMasked == MotionEvent.ACTION_DOWN || e.actionMasked == MotionEvent.ACTION_MOVE; false }
         scroll.setOnScrollChangeListener { _, _, y, _, _ ->
             val nearEnd = history.height - (y + scroll.height) < dp(120)
-            if (nearEnd) { followLatest = true; unseenNew = false } else if (touching) followLatest = false
+            if (nearEnd && history.paddingBottom == dp(16) && (touching || followLatest)) { followLatest = true; unseenNew = false } else if (touching) followLatest = false
             updateJump()
         }
         // Late layout changes (images loading, cards expanding, keyboard opening) keep the end in view.
-        val keepEnd = View.OnLayoutChangeListener { _, _, top, _, bottom, _, oldTop, _, oldBottom -> if (followLatest && (bottom - top) != (oldBottom - oldTop)) scroll.post { scroll.scrollTo(0, (history.height - scroll.height).coerceAtLeast(0)) } }
+        val keepEnd = View.OnLayoutChangeListener { _, _, top, _, bottom, _, oldTop, _, oldBottom -> if (followLatest && (bottom - top) != (oldBottom - oldTop)) scroll.post { if (followLatest) scroll.scrollTo(0, (history.height - scroll.height).coerceAtLeast(0)) } }
         history.addOnLayoutChangeListener(keepEnd)
         scroll.addOnLayoutChangeListener(keepEnd)
         root.addView(historyFrame, ui.lp(MATCH, 0, 1f))
@@ -607,20 +614,28 @@ class MainActivity : Activity() {
         queueBox = ui.column()
         root.addView(queueBox, ui.lp(start = 10, end = 10))
 
+        conversationControls = ui.column().apply { visibility = View.GONE }
+        root.addView(conversationControls, ui.lp(start = 10, end = 10))
+
         // Composer
         val box = ui.column().apply { background = ui.shape(C.PANEL, 22, 1, C.LINE2); setPadding(dp(10), dp(6), dp(10), dp(8)) }
         composerBox = box
         composerHint = ui.text("", 11f, C.TX3).apply { visibility = View.GONE; setPadding(dp(4), dp(4), 0, 0); setOnClickListener { if (voiceStage == 3) stopRefine("Refinamento interrompido — texto mantido.") } }
         box.addView(composerHint)
+        engineStrip = ui.row().apply { setPadding(dp(2), dp(2), dp(2), 0) }
+        box.addView(engineStrip, ui.lp())
         composer = PasteAwareEditText(this) { uris -> addAttachmentUris(uris) }.apply {
             hint = "Mensagem para o Codex…"; setHintTextColor(C.TX3); setTextColor(C.TX); textSize = 15f; background = null
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
-            maxLines = 6; setPadding(dp(4), dp(6), dp(4), dp(6))
+            maxLines = 4; setPadding(dp(4), dp(6), dp(4), dp(6))
             setText(prefs.getString(draftKey(), ""))
         }
         attachmentStrip = ui.row()
         box.addView(HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(attachmentStrip) }, ui.lp(bottom = 2))
-        box.addView(composer, ui.lp())
+        val writing = ui.column().apply { addView(composer, ui.lp()) }
+        val composerBody = ui.row().apply { gravity = Gravity.BOTTOM }
+        composerBody.addView(writing, ui.lp(0, WRAP, 1f))
+        box.addView(composerBody, ui.lp())
         recordingBar = ui.row().apply { visibility = View.GONE; setPadding(dp(2), dp(4), dp(2), dp(4)) }
         recordingBar.addView(ui.action("■ Parar e transcrever", primary = true) { finishRecording(send = prefs.getBoolean("voiceAutoSend", false)) }.apply { contentDescription = "Parar gravação e transcrever" }, ui.lp(WRAP, dp(48), end = 8))
         recordingLevel = ui.text("", 12f, C.LAV).apply { maxLines = 1 }
@@ -639,6 +654,8 @@ class MainActivity : Activity() {
         listenBar.addView(listenDone, ui.lp(WRAP, dp(40), start = 4))
         listenSpinner = ProgressBar(this).apply { visibility = View.GONE; isIndeterminate = true }
         listenBar.addView(listenSpinner, ui.lp(dp(32), dp(32), start = 8))
+        listenSendNow = ui.action("Enviar agora", primary = true) { sendCurrentDictation() }.apply { visibility = View.GONE }
+        listenBar.addView(listenSendNow, ui.lp(WRAP, dp(40), start = 4))
         box.addView(listenBar, ui.lp())
         val tools = ui.row()
         composerRow = tools
@@ -658,6 +675,8 @@ class MainActivity : Activity() {
         }
         steerButton = steer
         tools.addView(steer, ui.lp(WRAP, WRAP, end = 8))
+        reviewButton = ui.iconButton(R.drawable.ic_spellcheck, "Revisar ortografia do texto", C.TX2, bordered = false) { reviewText() }.apply { alpha = 0.4f; tooltipText = "Revisar texto" }
+        tools.addView(reviewButton, ui.lp(dp(38), dp(40), end = 2))
         tools.addView(micButton(), ui.lp(dp(40), dp(40), end = 4))
         sendButton = ImageButton(this).apply {
             setImageResource(R.drawable.ic_send); setColorFilter(C.LAV_DARK); contentDescription = "Enviar"
@@ -669,8 +688,17 @@ class MainActivity : Activity() {
                 submit()
             }
         }
-        tools.addView(sendButton, ui.lp(dp(42), dp(42)))
-        box.addView(tools, ui.lp(top = 2))
+        conversationStart = ui.text("✦", 20f, C.LAV).apply {
+            gravity = Gravity.CENTER
+            background = ui.shape(Color.TRANSPARENT, 12)
+            contentDescription = "Conversar por voz"
+            tooltipText = "Conversar por voz"
+            setOnClickListener { haptic(); startVoiceConversation() }
+        }
+        tools.addView(conversationStart, tools.childCount - 1, ui.lp(dp(40), dp(40), end = 2))
+        tools.addView(sendButton!!, ui.lp(dp(44), dp(44), start = 4))
+        writing.addView(tools, ui.lp(top = 2))
+        drawVoiceConversation()
         root.addView(box, ui.lp(start = 10, end = 10, top = 6, bottom = 8))
         composer.addTextChangedListener(object : android.text.TextWatcher {
             override fun afterTextChanged(s: android.text.Editable?) {
@@ -678,6 +706,7 @@ class MainActivity : Activity() {
                 // Editing (or sending) while the accurate pass runs stops it: the user's text wins.
                 if (voiceStage == 3 && s?.toString() != voiceLastComposite) stopRefine(null)
                 refreshSendState()
+                if (!reviewBusy) reviewButton?.alpha = if ((s?.trim()?.length ?: 0) >= 3) 1f else 0.4f
                 steer.visibility = if (running() && !s.isNullOrBlank() && canSteer()) View.VISIBLE else View.GONE
             }
             override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
@@ -730,6 +759,7 @@ class MainActivity : Activity() {
         liveDot.background = android.graphics.drawable.GradientDrawable().apply { shape = android.graphics.drawable.GradientDrawable.OVAL; setColor(if (busy) C.LAV else C.GREEN) }
         stopButton.visibility = if (busy) View.VISIBLE else View.GONE
         settingsChip.text = modelLabel(account())
+        updateVoiceConversation()
         if (::steerButton.isInitialized && ::composer.isInitialized) steerButton.visibility = if (busy && (composer.text.isNotBlank() || attachments.isNotEmpty()) && canSteer()) View.VISIBLE else View.GONE
         val transcribing = transcribingThread == threadId
         composerHint.visibility = if (busy || transcribing || voice.recording || voiceHint.isNotEmpty()) View.VISIBLE else View.GONE
@@ -768,6 +798,7 @@ class MainActivity : Activity() {
                 latest = turns
             } else { older = turns + older; next = data.str("nextCursor") }
             drawHistory(before.isNotEmpty())
+            if (before.isEmpty()) checkVoiceReplies()
         }
     }
 
@@ -1002,6 +1033,7 @@ class MainActivity : Activity() {
             "server-request", "request-resolved" -> { if (!isLocal()) readApprovals(); scheduleRefresh() }
             "thread-usage" -> readContext()
             "turn-completed" -> {
+                if (fresh) checkVoiceReplies(data.optJSONObject("turn"))
                 if (fresh && prefs.getBoolean("voiceReadAnswers", false) && sentByVoice.isNotEmpty() && (sentByVoice == threadId || sentByVoice == "new")) {
                     sentByVoice = ""
                     data.optJSONObject("turn")?.optJSONArray("items").objects().lastOrNull { it.str("type") == "agentMessage" && it.str("text").isNotBlank() }?.let { speak(it.str("text")) }
@@ -1127,7 +1159,9 @@ class MainActivity : Activity() {
         }
         while (history.childCount > wanted.size) history.removeViewAt(history.childCount - 1)
         if (!prepend && previousHeight > 0 && !atBottom) followLatest = followLatest && atBottom
+        val revision = expansionRevision
         scroll.post {
+            if (revision != expansionRevision) return@post
             when {
                 prepend -> scroll.scrollTo(0, previousY + history.height - previousHeight)
                 followLatest || previousHeight == 0 -> { followLatest = true; scroll.scrollTo(0, (history.height - scroll.height).coerceAtLeast(0)) }
@@ -1148,8 +1182,7 @@ class MainActivity : Activity() {
         bubble.layoutParams = ui.lp(WRAP, WRAP, top = 6, bottom = 10, start = 40).apply { gravity = Gravity.END }
         pendingBubble = bubble
         history.addView(bubble)
-        followLatest = true
-        scroll.post { scroll.scrollTo(0, (history.height - scroll.height).coerceAtLeast(0)) }
+        scrollToLatest()
     }
     private fun clearPendingMessage() { pendingBubble?.let { (it.parent as? ViewGroup)?.removeView(it) }; pendingBubble = null }
 
@@ -1161,8 +1194,15 @@ class MainActivity : Activity() {
         if (user != null) userBubble(user, turn)
         val agents = items.filter { it.str("type") == "agentMessage" && it.str("text").isNotBlank() }
         val final = agents.lastOrNull { it.str("phase") == "final_answer" } ?: if (!busy) agents.lastOrNull() else null
-        val steps = items.filter { it.str("type") in TOOL_TYPES || (it.str("type") == "userMessage" && it !== user) || (it.str("type") == "agentMessage" && it !== final && it.str("text").isNotBlank()) }
-        if (steps.isNotEmpty() || busy) workCard(turn, steps, busy)
+        val steps = items.filter { item ->
+            when (val type = item.str("type")) {
+                "reasoning" -> reasoningText(item).isNotBlank()
+                "userMessage" -> item !== user
+                "agentMessage" -> item !== final && item.str("text").isNotBlank()
+                else -> type in TOOL_TYPES
+            }
+        }
+        if (steps.isNotEmpty() || busy) workCard(turn, steps, busy, final != null)
         if (final != null) {
             val acc = turn.optJSONObject("account")
             val box = ui.column()
@@ -1175,7 +1215,7 @@ class MainActivity : Activity() {
             if (ms > 0 && !busy) footer.addView(ui.pill("⏱ Trabalhou por ${duration(ms)}"), ui.lp(WRAP, WRAP, end = 6))
             val answerText = final.str("text")
             footer.addView(ui.pill("Copiar").apply { contentDescription = "Copiar resposta"; setPadding(dp(10), dp(4), dp(10), dp(4)); setOnClickListener { haptic(); copyText(answerText) } })
-            footer.addView(ui.pill("Ouvir").apply { contentDescription = "Ouvir resposta"; setPadding(dp(10), dp(4), dp(10), dp(4)); setOnClickListener { haptic(); if (speaking()) { stopSpeaking(); text = "Ouvir" } else { speak(answerText); text = "Parar" } } }, ui.lp(WRAP, WRAP, start = 6))
+            footer.addView(ui.pill("Ouvir").apply { contentDescription = "Ouvir resposta"; setPadding(dp(10), dp(4), dp(10), dp(4)); setOnClickListener { haptic(); if (voiceConversation != null) ui.toast("Use Falar para interromper a leitura da conversa por voz.") else if (speaking()) { stopSpeaking(); text = "Ouvir" } else { speak(answerText); text = "Parar" } } }, ui.lp(WRAP, WRAP, start = 6))
             footer.addView(ui.pill("Citar").apply { contentDescription = "Citar na próxima mensagem"; setPadding(dp(10), dp(4), dp(10), dp(4)); setOnClickListener { haptic(); quoteIntoComposer(answerText) } }, ui.lp(WRAP, WRAP, start = 6))
             footer.addView(ui.pill("Compartilhar").apply { contentDescription = "Compartilhar resposta"; setPadding(dp(10), dp(4), dp(10), dp(4)); setOnClickListener {
                 startActivity(android.content.Intent.createChooser(android.content.Intent(android.content.Intent.ACTION_SEND).setType("text/plain").putExtra(android.content.Intent.EXTRA_TEXT, answerText), "Compartilhar resposta"))
@@ -1250,11 +1290,41 @@ class MainActivity : Activity() {
     }
     private fun dp(f: Float) = f * resources.displayMetrics.density
 
+    private fun scrollToExpansion(header: View) {
+        followLatest = false
+        val revision = ++expansionRevision
+        val viewport = scroll
+        val observer = viewport.viewTreeObserver
+        observer.addOnPreDrawListener(object : ViewTreeObserver.OnPreDrawListener {
+            override fun onPreDraw(): Boolean {
+                if (revision == expansionRevision && viewport === scroll && header.isAttachedToWindow) {
+                    val bounds = android.graphics.Rect(0, 0, header.width, header.height)
+                    viewport.offsetDescendantRectToMyCoords(header, bounds)
+                    // Leave enough room to anchor a header even when it is in the final turn.
+                    val last = history.getChildAt(history.childCount - 1)
+                    val contentBottom = last.bottom + (last.layoutParams as LinearLayout.LayoutParams).bottomMargin
+                    val padding = maxOf(dp(16), bounds.top + viewport.height - contentBottom)
+                    if (history.paddingBottom != padding) {
+                        history.setPadding(history.paddingLeft, history.paddingTop, history.paddingRight, padding)
+                        return false
+                    }
+                    viewport.scrollTo(0, bounds.top)
+                    updateJump()
+                }
+                if (observer.isAlive) observer.removeOnPreDrawListener(this)
+                else viewport.viewTreeObserver.removeOnPreDrawListener(this)
+                return true
+            }
+        })
+    }
+
     /** "Trabalhando" card: every tool call of the turn, collapsible, newest state on top. */
-    private fun workCard(turn: JSONObject, steps: List<JSONObject>, busy: Boolean) {
+    private fun workCard(turn: JSONObject, steps: List<JSONObject>, busy: Boolean, hasFinal: Boolean) {
         val id = turn.str("id")
-        val keepConversationVisible = steps.any { it.str("type") == "userMessage" || it.str("type") == "agentMessage" }
-        val open = if (busy || keepConversationVisible) id !in collapsed else id in expanded
+        // Keep progress visible while working or when there is no final answer to replace it.
+        // Once an answer arrives, default to a compact card; the details remain available on tap.
+        val openByDefault = busy || !hasFinal
+        val open = if (openByDefault) id !in collapsed else id in expanded
         val card = ui.card(C.PANEL, C.LINE, 16, 0)
         val head = ui.row().apply { setPadding(dp(12), dp(10), dp(12), dp(10)) }
         head.addView(ui.dot(if (busy) C.LAV else C.GREEN).also { if (busy) pulse(it) })
@@ -1266,9 +1336,12 @@ class MainActivity : Activity() {
         if (busy) { liveTimer = timer to turn.optDouble("startedAt"); clock.removeCallbacks(timerTick); clock.postDelayed(timerTick, 1000) }
         head.addView(ui.space(), ui.lp(0, 1, 1f))
         head.addView(ui.text("${steps.size} etapa${if (steps.size == 1) "" else "s"} ${if (open) "▴" else "▾"}", 12f, C.TX3))
+        head.tag = "work-header:$id"
         head.setOnClickListener {
-            if (busy || keepConversationVisible) { if (!collapsed.remove(id)) collapsed += id } else { if (!expanded.remove(id)) expanded += id }
+            followLatest = false
+            if (openByDefault) { if (!collapsed.remove(id)) collapsed += id } else { if (!expanded.remove(id)) expanded += id }
             rendered = ""; drawHistory(false)
+            if (!open) turnViews[id]?.second?.findViewWithTag<View>(head.tag)?.let(::scrollToExpansion)
         }
         card.addView(head)
         if (open) {
@@ -1281,13 +1354,10 @@ class MainActivity : Activity() {
             }
             // All actions of the turn in ONE expandable line at the top; thoughts and updates follow in order.
             val actions = visible.filter { it.str("type") !in setOf("reasoning", "agentMessage", "userMessage") }
-            if (actions.isNotEmpty()) card.addView(actionGroup(id, 0, actions, busy && visible.lastOrNull()?.let { it.str("type") !in setOf("reasoning", "agentMessage", "userMessage") } == true))
-            visible.forEach { step ->
-                when (step.str("type")) {
-                    "reasoning" -> card.addView(thoughtRow(step))
-                    "agentMessage", "userMessage" -> card.addView(stepRow(step, false))
-                }
-            }
+            if (actions.isNotEmpty()) card.addView(actionGroup(id, if (!busy && hasFinal) 1 else 0, actions, busy && visible.lastOrNull()?.let { it.str("type") !in setOf("reasoning", "agentMessage", "userMessage") } == true))
+            val messages = visible.filter { it.str("type") in setOf("reasoning", "agentMessage", "userMessage") }
+            if (!busy && hasFinal && messages.isNotEmpty()) card.addView(messageGroup(id, messages))
+            else messages.forEach { step -> card.addView(if (step.str("type") == "reasoning") thoughtRow(step) else stepRow(step, false)) }
             if (busy && steps.isEmpty()) card.addView(ui.text("Preparando…", 12.5f, C.TX3).apply { setPadding(dp(12), dp(10), dp(12), dp(12)) })
         }
         sink.addView(card, ui.lp(bottom = 12))
@@ -1295,14 +1365,57 @@ class MainActivity : Activity() {
 
     private val openGroups = HashSet<String>()
 
-    private fun reasoningText(item: JSONObject) = item.optJSONArray("summary").strings().joinToString(" ").trim().ifBlank { item.str("text").trim() }
+    /** Completed turns keep updates, orientations and thoughts together, in their original order. */
+    private fun messageGroup(turnId: String, items: List<JSONObject>): View {
+        val key = "$turnId:messages"
+        val wrap = ui.column()
+        val head = ui.row().apply { setPadding(dp(12), dp(10), dp(12), dp(10)) }
+        head.addView(ui.text("💬", 14f), ui.lp(WRAP, WRAP, end = 10))
+        head.addView(ui.text("Mensagens e pensamentos · ${items.size}", 13f, C.TX), ui.lp(0, WRAP, 1f))
+        val arrow = ui.text(if (key in openGroups) "▴" else "▾", 12f, C.TX3)
+        head.addView(arrow)
+        val list = ui.column().apply { visibility = if (key in openGroups) View.VISIBLE else View.GONE }
+        items.forEach { step -> list.addView(if (step.str("type") == "reasoning") thoughtRow(step) else stepRow(step, false)) }
+        head.setOnClickListener {
+            val showing = list.visibility == View.VISIBLE
+            list.visibility = if (showing) View.GONE else View.VISIBLE
+            arrow.text = if (showing) "▾" else "▴"
+            if (showing) openGroups.remove(key) else {
+                openGroups.add(key)
+                scrollToExpansion(head)
+            }
+        }
+        wrap.addView(head); wrap.addView(list)
+        return wrap
+    }
+
+    private fun reasoningText(item: JSONObject): String {
+        fun summaryPart(part: Any?): String = when (part) {
+            is String -> part.trim()
+            is JSONObject -> part.str("text").trim()
+            else -> ""
+        }
+        val summary = when (val value = item.opt("summary")) {
+            is JSONArray -> (0 until value.length()).map { summaryPart(value.opt(it)) }
+                .filter { it.isNotBlank() }.joinToString("\n")
+            else -> summaryPart(value)
+        }
+        return summary.ifBlank { item.str("text").trim() }
+    }
 
     /** A thought: light text with a small marker (no check box), kept readable but not loud. */
     private fun thoughtRow(item: JSONObject): View {
         val box = ui.row().apply { gravity = Gravity.TOP; setPadding(dp(14), dp(6), dp(12), dp(6)) }
         box.addView(ui.text("💭", 12f), ui.lp(WRAP, WRAP, end = 8))
-        val text = reasoningText(item)
-        box.addView(ui.text(text.ifBlank { "Analisando…" }, 12.5f, C.TX2).apply { maxLines = 4; ellipsize = android.text.TextUtils.TruncateAt.END; setOnClickListener { maxLines = if (maxLines == 4) Int.MAX_VALUE else 4 } }, ui.lp(0, WRAP, 1f))
+        box.addView(ui.text(reasoningText(item), 12.5f, C.TX2).apply {
+            maxLines = 4
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setOnClickListener {
+                val opening = maxLines == 4
+                maxLines = if (opening) Int.MAX_VALUE else 4
+                if (opening) scrollToExpansion(box)
+            }
+        }, ui.lp(0, WRAP, 1f))
         return box
     }
 
@@ -1331,7 +1444,10 @@ class MainActivity : Activity() {
             val showing = list.visibility == View.VISIBLE
             list.visibility = if (showing) View.GONE else View.VISIBLE
             arrow.text = if (showing) "▾" else "▴"
-            if (showing) openGroups.remove(key) else openGroups.add(key)
+            if (showing) openGroups.remove(key) else {
+                openGroups.add(key)
+                scrollToExpansion(head)
+            }
         }
         wrap.addView(head); wrap.addView(list)
         return wrap
@@ -1372,7 +1488,9 @@ class MainActivity : Activity() {
         if (type == "agentMessage") {
             val wrap = ui.column().apply { setPadding(dp(12), dp(6), dp(12), dp(6)) }
             val card = ui.card(0xff1c2030.toInt(), 0xff303956.toInt(), 12, 10)
-            card.addView(ui.text("Atualização do assistente", 11.5f, C.LAV, bold = true), ui.lp(bottom = 5))
+            val createdAt = item.optDouble("createdAt", 0.0)
+            val time = if (createdAt.isFinite() && createdAt > 0) " · ${messageTime(createdAt)}" else ""
+            card.addView(ui.text("Atualização do assistente$time", 11.5f, C.LAV, bold = true), ui.lp(bottom = 5))
             md.render(item.str("text"), card)
             wrap.addView(card); return wrap
         }
@@ -1406,9 +1524,22 @@ class MainActivity : Activity() {
                 visibility = View.GONE; setTextIsSelectable(true); background = ui.shape(0xff101113.toInt(), 8); setPadding(dp(8), dp(6), dp(8), dp(6))
             }
             texts.addView(out, ui.lp(top = 6))
-            box.setOnClickListener { out.visibility = if (out.visibility == View.VISIBLE) View.GONE else View.VISIBLE; if (type == "commandExecution") { detailView?.maxLines = if (out.visibility == View.VISIBLE) Int.MAX_VALUE else 1; detailView?.ellipsize = if (out.visibility == View.VISIBLE) null else android.text.TextUtils.TruncateAt.END } }
+            box.setOnClickListener {
+                val opening = out.visibility != View.VISIBLE
+                out.visibility = if (opening) View.VISIBLE else View.GONE
+                if (type == "commandExecution") {
+                    detailView?.maxLines = if (opening) Int.MAX_VALUE else 1
+                    detailView?.ellipsize = if (opening) null else android.text.TextUtils.TruncateAt.END
+                }
+                if (opening) scrollToExpansion(box)
+            }
         } else if (type == "commandExecution" && detailView != null) {
-            box.setOnClickListener { val expanded = detailView.maxLines == 1; detailView.maxLines = if (expanded) Int.MAX_VALUE else 1; detailView.ellipsize = if (expanded) null else android.text.TextUtils.TruncateAt.END }
+            box.setOnClickListener {
+                val opening = detailView.maxLines == 1
+                detailView.maxLines = if (opening) Int.MAX_VALUE else 1
+                detailView.ellipsize = if (opening) null else android.text.TextUtils.TruncateAt.END
+                if (opening) scrollToExpansion(box)
+            }
         }
         box.addView(texts, ui.lp(0, WRAP, 1f))
         return box
@@ -1459,16 +1590,8 @@ class MainActivity : Activity() {
         sink.addView(card, ui.lp(bottom = 14))
     }
 
-    private fun submit() {
-        if (sendingMessage) { ui.toast("Aguarde o envio terminar."); return }
-        val text = composer.text.toString().trim()
-        if (text.isEmpty() && attachments.isEmpty()) return
+    private fun turnBody(text: String): JSONObject {
         val body = obj("text" to text, "accountId" to accountId)
-        val sending = attachments.toList()
-        if (sending.isNotEmpty()) {
-            body.put("images", JSONArray(sending.filter { it.image }.map { obj("name" to it.name, "mime" to it.mime, "data" to it.data) }))
-            body.put("files", JSONArray(sending.filter { !it.image }.map { obj("name" to it.name, "mime" to it.mime, "data" to it.data) }))
-        }
         if (threadId.isNotEmpty()) body.put("threadId", threadId) else if (newCwd.isNotEmpty()) body.put("cwd", newCwd)
         val modelToSend = model.ifBlank {
             if (threadId.isEmpty() && accountId == "codex") catalogModel(accountId)?.str("id").orEmpty() else ""
@@ -1478,7 +1601,26 @@ class MainActivity : Activity() {
             if (model.isEmpty() && modelToSend.isNotEmpty()) account()?.str("effort").orEmpty() else ""
         }
         if (effortToSend.isNotEmpty()) body.put("effort", effortToSend)
+        return body
+    }
+
+    private fun submit() {
+        if (threadId.isEmpty() && voiceConversation?.sending == true) {
+            ui.toast("Aguarde o primeiro envio por voz terminar.")
+            return
+        }
+        if (sendingMessage) { ui.toast("Aguarde o envio terminar."); return }
+        val text = composer.text.toString().trim()
+        if (text.isEmpty() && attachments.isEmpty()) return
+        if (voiceStage == 3 && draftKey() == voiceThreadKey) stopRefine(null)
+        val body = turnBody(text)
+        val sending = attachments.toList()
+        if (sending.isNotEmpty()) {
+            body.put("images", JSONArray(sending.filter { it.image }.map { obj("name" to it.name, "mime" to it.mime, "data" to it.data) }))
+            body.put("files", JSONArray(sending.filter { !it.image }.map { obj("name" to it.name, "mime" to it.mime, "data" to it.data) }))
+        }
         val sendingThread = threadId
+        if (sendingThread.isEmpty()) stopVoiceConversation()
         val draftKey = draftKey(sendingThread)
         composer.isEnabled = false
         sendingMessage = true
@@ -1680,8 +1822,12 @@ class MainActivity : Activity() {
 
     private var streamer: VoiceStreamer? = null
     private val voiceUpload = Executors.newSingleThreadExecutor()
-    @Volatile private var voiceSession = ""
-    @Volatile private var voiceUploadError = ""
+    private class VoiceUploadSession {
+        @Volatile var id = ""
+        @Volatile var error = ""
+        @Volatile var closed = false
+    }
+    private var voiceUploadSession: VoiceUploadSession? = null
     private var voiceStage = 0 // 0 idle · 1 recording · 2 finishing (live text) · 3 refining
     private var voiceHoldMode = false
     private var voiceBaseText = ""
@@ -1695,12 +1841,32 @@ class MainActivity : Activity() {
     private var composerBox: LinearLayout? = null
     private var listenDone: TextView? = null
     private var listenSpinner: ProgressBar? = null
+    private var listenSendNow: TextView? = null
+    private var serverVoiceHasText = false
     private var shimmer: ShimmerBorder? = null
 
-    /** "Concluir" turns into a spinner while the last part is transcribed (no double taps). */
+    /** Offer immediate sending as soon as the composer has dictated text. */
     private fun setFinishing(on: Boolean) {
         listenDone?.apply { isEnabled = !on; visibility = if (on) View.GONE else View.VISIBLE }
-        listenSpinner?.visibility = if (on) View.VISIBLE else View.GONE
+        val readyToSend = on && if (recognizer != null) dictationHeard.isNotBlank() else serverVoiceHasText
+        listenSendNow?.visibility = if (readyToSend) View.VISIBLE else View.GONE
+        listenSpinner?.visibility = if (on && !readyToSend) View.VISIBLE else View.GONE
+    }
+
+    private fun sendCurrentDictation() {
+        if (tab != TAB_CHAT || sendingMessage || composer.text.isBlank()) return
+        when {
+            dictationFinishing && dictationHeard.isNotBlank() && draftKey() == liveDictationDraft -> closeListenBar()
+            voiceStage == 2 && serverVoiceHasText && draftKey() == voiceThreadKey -> {
+                streamer?.cancel()
+                closeVoiceSession()
+                endServerVoice()
+            }
+            else -> return
+        }
+        sentByVoice = threadId.ifEmpty { "new" }
+        haptic()
+        submit()
     }
 
     /** Moving gradient around the composer while the accurate transcript is on its way. */
@@ -1730,6 +1896,7 @@ class MainActivity : Activity() {
     private fun previewText() = listOf(previewCommitted, previewPartial).filter { it.isNotBlank() }.joinToString(" ").trim()
 
     private fun startPreview() {
+        previewCommitted = ""; previewPartial = ""; previewHealthy = false
         if (Build.VERSION.SDK_INT < 33 || !prefs.getBoolean("voicePreview", true)) return
         runCatching {
             val onDevice = Build.VERSION.SDK_INT >= 33 && android.speech.SpeechRecognizer.isOnDeviceRecognitionAvailable(this)
@@ -1737,7 +1904,7 @@ class MainActivity : Activity() {
                 else if (android.speech.SpeechRecognizer.isRecognitionAvailable(this)) android.speech.SpeechRecognizer.createSpeechRecognizer(this) else return
             val pipe = android.os.ParcelFileDescriptor.createPipe()
             previewOut = android.os.ParcelFileDescriptor.AutoCloseOutputStream(pipe[1])
-            previewCommitted = ""; previewPartial = ""; previewAlive = true; previewHealthy = true
+            previewAlive = true; previewHealthy = true
             recognizer.setRecognitionListener(object : android.speech.RecognitionListener {
                 override fun onReadyForSpeech(params: Bundle?) {}
                 override fun onBeginningOfSpeech() {}
@@ -1745,22 +1912,25 @@ class MainActivity : Activity() {
                 override fun onBufferReceived(buffer: ByteArray?) {}
                 override fun onEndOfSpeech() {}
                 override fun onPartialResults(partial: Bundle?) {
+                    if (previewRecognizer !== recognizer) return
                     previewPartial = partial?.getStringArrayList(android.speech.SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
                     showPreview()
                 }
                 override fun onSegmentResults(segment: Bundle) {
+                    if (previewRecognizer !== recognizer) return
                     val text = segment.getStringArrayList(android.speech.SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
                     if (text.isNotBlank()) previewCommitted = listOf(previewCommitted, text).filter { it.isNotBlank() }.joinToString(" ")
                     previewPartial = ""; showPreview()
                 }
                 override fun onResults(results: Bundle?) {
+                    if (previewRecognizer !== recognizer) return
                     if (voiceStage == 1) previewHealthy = false // the phone recognizer ended while the user is still talking
                     val text = results?.getStringArrayList(android.speech.SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
                     if (text.isNotBlank() && !previewText().endsWith(text)) { previewCommitted = listOf(previewCommitted, text).filter { it.isNotBlank() }.joinToString(" ") }
                     previewPartial = ""; showPreview()
                 }
-                override fun onEndOfSegmentedSession() { if (voiceStage == 1) previewHealthy = false; previewAlive = false }
-                override fun onError(error: Int) { if (voiceStage == 1) previewHealthy = false; previewAlive = false } // Whisper keeps working; only the preview stops
+                override fun onEndOfSegmentedSession() { if (previewRecognizer === recognizer) { if (voiceStage == 1) previewHealthy = false; previewAlive = false } }
+                override fun onError(error: Int) { onEndOfSegmentedSession() } // Whisper keeps working; only the preview stops
                 override fun onEvent(eventType: Int, params: Bundle?) {}
             })
             val intent = Intent(android.speech.RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
@@ -1773,8 +1943,8 @@ class MainActivity : Activity() {
                 putExtra(android.speech.RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, VoiceStreamer.RATE)
                 putExtra(android.speech.RecognizerIntent.EXTRA_SEGMENTED_SESSION, android.speech.RecognizerIntent.EXTRA_AUDIO_SOURCE)
             }
-            recognizer.startListening(intent)
             previewRecognizer = recognizer
+            recognizer.startListening(intent)
         }.onFailure { stopPreview() }
     }
 
@@ -1798,40 +1968,541 @@ class MainActivity : Activity() {
         previewRecognizer = null
     }
 
+    private class SpokenTurn(val text: String, val existingTurns: Set<String>) {
+        var id = ""
+    }
+
+    private class VoiceConversation(var draft: String) {
+        @Volatile var ended = false
+        var transcribing = false
+        var sending = false
+        var speaking = false
+        var paused = false
+        var sendCapture = false
+        var caption = ""
+        var sentAt = 0L
+        var progressAt = 0L
+        var progressKey = ""
+        var job: BgJob? = null
+        var request: java.util.concurrent.Future<*>? = null
+        val waiting = mutableListOf<SpokenTurn>()
+        val replies = ArrayDeque<String>()
+        val handledTurns = LinkedHashSet<String>()
+    }
+
+    private var voiceConversation: VoiceConversation? = null
+    private var conversationCapture: VoiceStreamer? = null
+    private var conversationPermissionKey: String? = null
+    private lateinit var conversationControls: LinearLayout
+    private lateinit var conversationStart: TextView
+    private var conversationStatus: TextView? = null
+    private var conversationCaption: TextView? = null
+    private var conversationWave: VoiceWave? = null
+    private var conversationSend: TextView? = null
+    private var conversationPause: TextView? = null
+    private var conversationStop: TextView? = null
+    private var conversationTitle: TextView? = null
+
+    private var conversationCenter: TextView? = null
+    private var conversationCenterLabel: TextView? = null
+    private var conversationPauseLabel: TextView? = null
+    private var conversationWho: TextView? = null
+
+    /** Round control with a caption underneath. */
+    private fun voiceControl(glyph: String, label: String, fill: Int, fg: Int, size: Int, onClick: () -> Unit): Triple<LinearLayout, TextView, TextView> {
+        val column = ui.column().apply { gravity = Gravity.CENTER_HORIZONTAL }
+        val button = ui.text(glyph, if (size >= 64) 24f else 19f, fg, bold = true).apply {
+            gravity = Gravity.CENTER
+            background = android.graphics.drawable.GradientDrawable().apply { shape = android.graphics.drawable.GradientDrawable.OVAL; setColor(fill) }
+            contentDescription = label
+            isClickable = true; isFocusable = true
+            setOnClickListener {
+                haptic()
+                animate().scaleX(0.9f).scaleY(0.9f).setDuration(70).withEndAction { animate().scaleX(1f).scaleY(1f).setDuration(110).start() }.start()
+                onClick()
+            }
+        }
+        column.addView(button, ui.lp(dp(size), dp(size)))
+        val caption = ui.text(label, 11.5f, C.TX3).apply { gravity = Gravity.CENTER; maxLines = 1 }
+        column.addView(caption, ui.lp(WRAP, WRAP, top = 6))
+        return Triple(column, button, caption)
+    }
+
+    /** Voice mode: a dedicated panel in place of the composer, with an orb, the state and round controls. */
+    private fun drawVoiceConversation() {
+        if (!::conversationControls.isInitialized || tab != TAB_CHAT) return
+        val panel = conversationControls
+        panel.removeAllViews()
+        conversationStatus = null; conversationCaption = null; conversationWave = null
+        conversationSend = null; conversationPause = null; conversationStop = null; conversationTitle = null
+        conversationCenter = null; conversationCenterLabel = null; conversationPauseLabel = null; conversationWho = null
+        val session = voiceConversation
+        panel.visibility = if (session == null) View.GONE else View.VISIBLE
+        composerBox?.visibility = if (session == null) View.VISIBLE else View.GONE
+        if (session == null) return
+        panel.background = android.graphics.drawable.GradientDrawable(
+            android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(0xff1c2033.toInt(), C.PANEL)
+        ).apply { cornerRadius = dp(28).toFloat(); setStroke(dp(1), C.LINE2) }
+        panel.setPadding(dp(16), dp(12), dp(16), dp(14))
+        panel.gravity = Gravity.CENTER_HORIZONTAL
+        val head = ui.row()
+        head.addView(ui.text("✦ Conversa por voz", 12.5f, C.LAV, bold = true), ui.lp(0, WRAP, 1f))
+        conversationWho = ui.pill("", C.TX2)
+        head.addView(conversationWho, ui.lp(WRAP, WRAP, end = 6))
+        head.addView(ui.pill("⌨ Digitar", C.TX2).apply {
+            setPadding(dp(10), dp(5), dp(10), dp(5)); contentDescription = "Encerrar voz e digitar"
+            setOnClickListener { stopVoiceConversation(); composer.requestFocus() }
+        })
+        panel.addView(head, ui.lp())
+        conversationWave = VoiceWave(this, C.LAV)
+        panel.addView(conversationWave, ui.lp(dp(170), dp(170), top = 2))
+        conversationStatus = ui.text("", 18f, C.TX, bold = true).apply {
+            gravity = Gravity.CENTER; maxLines = 2; accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        panel.addView(conversationStatus, ui.lp())
+        conversationCaption = ui.text("", 14f, C.TX2).apply {
+            gravity = Gravity.CENTER; maxLines = 3; ellipsize = android.text.TextUtils.TruncateAt.END
+        }
+        panel.addView(conversationCaption, ui.lp(top = 6))
+        val row = ui.row().apply { gravity = Gravity.CENTER; setPadding(0, dp(16), 0, 0) }
+        val (pauseBox, pause, pauseLabel) = voiceControl("❚❚", "Pausar", C.CARD2, C.TX, 56) {
+            session.paused = !session.paused
+            if (session.paused) { conversationCapture?.cancel(); conversationCapture = null }
+            updateVoiceConversation(); continueVoiceConversation(session)
+        }
+        conversationPause = pause; conversationPauseLabel = pauseLabel
+        row.addView(pauseBox, ui.lp(0, WRAP, 1f))
+        val (centerBox, center, centerLabel) = voiceControl("↑", "Enviar agora", C.LAV, C.LAV_DARK, 68) {
+            if (session.speaking || session.replies.isNotEmpty()) interruptVoiceReply(session)
+            else {
+                val capture = conversationCapture ?: return@voiceControl
+                if (!capture.active || capture.elapsedMs < 300) return@voiceControl
+                session.sendCapture = true
+                capture.stop()
+            }
+        }
+        conversationCenter = center; conversationCenterLabel = centerLabel
+        row.addView(centerBox, ui.lp(0, WRAP, 1f))
+        val (endBox, _, _) = voiceControl("✕", "Encerrar", 0xff4a1f26.toInt(), 0xffff9c9c.toInt(), 56) { stopVoiceConversation() }
+        row.addView(endBox, ui.lp(0, WRAP, 1f))
+        panel.addView(row, ui.lp())
+        updateVoiceConversation()
+    }
+
+    private fun updateVoiceConversation() {
+        val session = voiceConversation ?: return
+        val answerer = if (running()) currentAnswerer() else accountId
+        val who = account(answerer)?.str("label").orEmpty().ifBlank { answerer.ifBlank { "Agente" } }
+        val capture = conversationCapture
+        val hearing = capture?.heardSpeech == true && !session.speaking
+        conversationWho?.text = who
+        val interrupt = session.speaking || session.replies.isNotEmpty()
+        conversationCenter?.text = if (interrupt) "■" else "↑"
+        conversationCenterLabel?.text = if (interrupt) "Interromper" else "Enviar agora"
+        conversationCenter?.alpha = if (interrupt || capture != null) 1f else 0.4f
+        conversationPause?.text = if (session.paused) "🎙" else "❚❚"
+        conversationPauseLabel?.text = if (session.paused) "Retomar" else "Pausar"
+        conversationWave?.mode = when {
+            session.speaking -> VoiceWave.Mode.SPEAKING
+            session.paused -> VoiceWave.Mode.IDLE
+            session.transcribing || session.sending || running() -> VoiceWave.Mode.THINKING
+            capture != null -> VoiceWave.Mode.LISTENING
+            else -> VoiceWave.Mode.IDLE
+        }
+        conversationStatus?.text = when {
+            session.speaking -> "Falando"
+            hearing -> "Ouvindo você…"
+            session.transcribing -> "Entendendo…"
+            session.sending -> "Enviando…"
+            session.paused -> "Microfone pausado"
+            capture == null -> "Preparando microfone…"
+            running() || session.waiting.isNotEmpty() -> "Trabalhando · pode falar"
+            else -> "Pode falar"
+        }
+        if (session.speaking && session.caption.isBlank()) session.caption = "Fale para interromper"
+        conversationCaption?.text = session.caption
+        conversationCaption?.visibility = if (session.caption.isBlank()) View.GONE else View.VISIBLE
+        maybeSpeakProgress(session)
+    }
+
+    private fun startVoiceConversation() {
+        if (voiceConversation != null || tab != TAB_CHAT) return
+        if (threadId.isEmpty() && sendingMessage) {
+            ui.toast("Aguarde o primeiro envio terminar.")
+            return
+        }
+        if (voiceStage != 0 || voiceActive() || voice.recording || transcribingThread != null || conversationCapture != null || minutesStreamer != null) {
+            ui.toast("Aguarde a gravação atual terminar.")
+            return
+        }
+        if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            conversationPermissionKey = draftKey()
+            requestPermissions(arrayOf(android.Manifest.permission.RECORD_AUDIO), ASK_MIC_CONVERSATION)
+            return
+        }
+        stopSpeaking()
+        hideKeyboard()
+        val session = VoiceConversation(draftKey())
+        session.progressAt = System.currentTimeMillis()
+        voiceConversation = session
+        drawVoiceConversation()
+        continueVoiceConversation(session)
+    }
+
+    private fun hideKeyboard() {
+        if (!::composer.isInitialized) return
+        (getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager).hideSoftInputFromWindow(composer.windowToken, 0)
+        composer.clearFocus()
+    }
+
+    private fun stopVoiceConversation() {
+        val session = voiceConversation ?: return
+        voiceConversation = null
+        session.ended = true
+        conversationCapture?.cancel()
+        conversationCapture = null
+        session.request?.cancel(true)
+        session.job?.let { dismissJob(it) }
+        if (session.speaking) stopSpeaking()
+        drawVoiceConversation()
+    }
+
+    /** Stops the app's voice and drops the queued replies; the full text stays in the chat. */
+    private fun interruptVoiceReply(session: VoiceConversation) {
+        session.replies.clear()
+        if (session.speaking) { stopSpeaking(); session.speaking = false }
+        conversationCapture?.strict = false
+        haptic()
+        updateVoiceConversation()
+        continueVoiceConversation(session)
+    }
+
+    private fun speakInConversation(session: VoiceConversation, text: String) {
+        session.speaking = true
+        session.caption = text
+        conversationCapture?.strict = true
+        updateVoiceConversation()
+        speak(text, onDone = {
+            if (voiceConversation === session && session.speaking) {
+                session.speaking = false
+                conversationCapture?.strict = false
+                updateVoiceConversation()
+                clock.postDelayed({ continueVoiceConversation(session) }, 250)
+            }
+        })
+    }
+
+    private fun continueVoiceConversation(session: VoiceConversation) {
+        if (voiceConversation !== session || session.draft != draftKey() || session.ended) return
+        if (session.transcribing || session.sending) { updateVoiceConversation(); return }
+        if (!session.speaking && session.replies.isNotEmpty() && conversationCapture?.heardSpeech != true) {
+            speakInConversation(session, session.replies.removeFirst())
+        }
+        if (conversationCapture == null && !session.paused) startConversationCapture(session)
+        updateVoiceConversation()
+    }
+
+    /** The mic stays open while the app talks (echo-cancelled), so speaking over the answer interrupts it. */
+    private fun startConversationCapture(session: VoiceConversation) {
+        session.sendCapture = false
+        var audio: ByteArray? = null
+        lateinit var capture: VoiceStreamer
+        capture = VoiceStreamer(
+            onChunk = { _, wav, _ -> audio = wav },
+            onLevel = { level -> runOnUiThread { if (conversationCapture === capture) conversationWave?.level(level) } },
+            maxSeconds = 40,
+            turnPauseMs = 1300,
+            source = android.media.MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+            onSpeech = {
+                runOnUiThread {
+                    if (voiceConversation !== session || conversationCapture !== capture) return@runOnUiThread
+                    if (session.speaking) {
+                        // Barge-in: the user talked over the answer.
+                        stopSpeaking(); session.speaking = false; session.replies.clear()
+                        capture.strict = false
+                        haptic()
+                    }
+                    session.caption = ""
+                    updateVoiceConversation()
+                }
+            },
+            onReleased = {
+                runOnUiThread {
+                    if (conversationCapture === capture) conversationCapture = null
+                    if (voiceConversation !== session) return@runOnUiThread
+                    val utterance = audio
+                    if (utterance != null && (capture.heardSpeech || session.sendCapture) && !session.paused) {
+                        turnCue()
+                        transcribeVoiceTurn(session, utterance)
+                    } else if (capture.elapsedMs == 0L && !session.paused) {
+                        stopVoiceConversation()
+                        ui.toast("O microfone parou de responder.")
+                    } else continueVoiceConversation(session)
+                }
+            },
+        )
+        capture.strict = session.speaking
+        conversationCapture = capture
+        runCatching { capture.start() }.onFailure {
+            conversationCapture = null
+            stopVoiceConversation()
+            ui.toast(it.message ?: "Microfone indisponível.")
+        }
+    }
+
+    /** Short tone + vibration: the turn was heard and is on its way. */
+    private fun turnCue() {
+        haptic(HapticFeedbackConstants.CONFIRM.takeIf { Build.VERSION.SDK_INT >= 30 } ?: HapticFeedbackConstants.KEYBOARD_TAP)
+        runCatching {
+            val tone = android.media.ToneGenerator(android.media.AudioManager.STREAM_MUSIC, 35)
+            tone.startTone(android.media.ToneGenerator.TONE_PROP_ACK, 120)
+            clock.postDelayed({ tone.release() }, 400)
+        }
+    }
+
+    private val stopWords = setOf("para", "pare", "parar", "espera", "espere", "peraí", "pera", "chega", "silêncio", "cala a boca", "ok", "tá bom", "ta bom", "beleza", "obrigado", "valeu")
+
+    private fun transcribeVoiceTurn(session: VoiceConversation, wav: ByteArray) {
+        session.transcribing = true
+        updateVoiceConversation()
+        session.request = voiceUpload.submit {
+            var path = ""
+            val result = runCatching {
+                val id = api.call("/api/voice/sessions", JSONObject()).str("id")
+                check(id.isNotBlank()) { "O servidor não abriu a sessão de voz." }
+                path = "/api/voice/sessions/${enc(id)}"
+                val data = android.util.Base64.encodeToString(wav, android.util.Base64.NO_WRAP)
+                api.call("$path/chunks", obj("seq" to 0, "mime" to "audio/wav", "final" to true, "data" to data))
+                api.call("$path/finish", JSONObject())
+                val deadline = android.os.SystemClock.elapsedRealtime() + 45_000
+                while (android.os.SystemClock.elapsedRealtime() < deadline) {
+                    val state = api.call(path)
+                    val errors = state.optJSONArray("errors").strings()
+                    check(errors.isEmpty() || state.str("text").isNotBlank()) { errors.joinToString("\n") }
+                    if (state.optBoolean("finished") && state.optInt("pending") == 0) return@runCatching state.str("text").trim()
+                    Thread.sleep(300)
+                }
+                error("A transcrição demorou demais.")
+            }
+            // A java.net request may return after cancellation. Close the server session either way.
+            if (path.isNotEmpty()) runCatching { api.call(path, method = "DELETE") }
+            runOnUiThread {
+                if (voiceConversation !== session) return@runOnUiThread
+                session.request = null
+                session.transcribing = false
+                result.onSuccess { text ->
+                    val bare = text.lowercase(Locale.ROOT).replace(Regex("[^\\p{L} ]"), "").trim()
+                    when {
+                        text.isBlank() -> { session.caption = "Não entendi. Pode repetir?"; continueVoiceConversation(session) }
+                        bare in stopWords -> { session.caption = ""; continueVoiceConversation(session) }
+                        else -> { session.caption = "Você: $text"; sendVoiceTurn(session, text) }
+                    }
+                }.onFailure {
+                    stopVoiceConversation()
+                    if (it is SessionExpired) login(it.message.orEmpty())
+                    else ui.toast(it.message ?: "Não consegui transcrever a fala.")
+                }
+            }
+        }
+    }
+
+    private fun sendVoiceTurn(session: VoiceConversation, text: String) {
+        val thread = threadId
+        val body = turnBody(text)
+        val steer = thread.isNotEmpty() && running() && currentAnswerer() == accountId
+        val spoken = SpokenTurn(text, allTurns().map { it.str("id") }.toSet())
+        session.sending = true
+        updateVoiceConversation()
+        request({
+            check(!session.ended) { "Conversa por voz encerrada." }
+            if (steer) {
+                try {
+                    api.call("/api/threads/${enc(thread)}/steer", obj("text" to text))
+                } catch (error: HarnessHttpError) {
+                    if (session.ended || error.status !in setOf(404, 405, 409, 501)) throw error
+                    api.call("/api/turn", body)
+                }
+            } else api.call("/api/turn", body)
+        }, onError = { message ->
+            if (voiceConversation === session) {
+                stopVoiceConversation()
+                HDialog(this).setTitle("Não consegui enviar a fala").setMessage("$message\n\n$text")
+                    .setPositiveButton("Copiar fala") { _, _ ->
+                        val clipboard = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                        clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Fala", text))
+                    }.setNegativeButton("Fechar", null).show()
+            }
+        }, scoped = false) { result ->
+            val created = result.str("threadId")
+            // Opening a first turn follows the same draft-to-thread transition as typed messages.
+            if (thread.isEmpty() && created.isNotEmpty() && threadId.isEmpty() && session.draft == draftKey()) {
+                threadId = created
+                newCwd = ""
+                val previousDraft = session.draft
+                session.draft = draftKey()
+                prefs.getString(previousDraft, null)?.let { draft ->
+                    prefs.edit().putString(session.draft, draft).remove(previousDraft).apply()
+                }
+                saveThread()
+            }
+            if (voiceConversation !== session) {
+                if (tab == TAB_CHAT && threadId.isNotEmpty() && threadId in listOf(thread, created)) readHistory()
+                return@request
+            }
+            session.sending = false
+            session.sentAt = System.currentTimeMillis()
+            session.progressAt = session.sentAt
+            session.progressKey = ""
+            if (thread.isNotEmpty() && created.isNotEmpty() && created != thread && threadId == thread) {
+                session.draft = draftKey(created)
+                openThread(created, "Nova conversa", threadCwd, result.str("accountId"))
+            }
+            spoken.id = result.str("turnId").ifBlank { result.optJSONObject("turn")?.str("id").orEmpty() }
+            session.waiting += spoken
+            if (session.waiting.size > 64) session.waiting.removeAt(0)
+            if (steer) session.caption = "Orientação enviada à execução atual."
+            if (result.optBoolean("queued")) session.caption = "Na fila: entra quando a execução atual terminar."
+            readHistory(silent = true)
+            readQueue()
+            checkVoiceReplies()
+            continueVoiceConversation(session)
+        }
+    }
+
+    /**
+     * What gets spoken: the opening of the answer (usually its summary), without links, paths or code.
+     * The full answer stays in the chat.
+     */
+    private fun spokenSummary(markdown: String): String {
+        val plain = markdown.replace(Regex("```[\\s\\S]*?```"), "\n\n")
+            .replace(Regex("\\[([^\\]]+)]\\([^)]*\\)"), "$1")
+            .replace(Regex("https?://\\S+"), "")
+            .replace(Regex("`([^`]*)`")) { m -> val v = m.groupValues[1]; if ('/' in v || v.length > 40) "" else v }
+            .replace(Regex("(?m)^\\s*\\|.*\\|\\s*$"), "")
+            .replace(Regex("(?:~|\\.{0,2})/[\\w./-]+"), "")
+            .replace(Regex("(?m)^#+\\s*"), "").replace("**", "").replace("__", "")
+        val paragraphs = plain.split(Regex("\\n\\s*\\n")).map { it.trim() }.filter { it.isNotEmpty() }
+        val sentences = mutableListOf<String>()
+        var length = 0
+        for (p in paragraphs) {
+            val line = p.lines().joinToString(" ") { it.replace(Regex("^\\s*([-*•]|\\d+[.)])\\s+"), "").trim() }
+            for (s in Regex("(?<=[.!?…])\\s+").split(line).map { it.trim() }.filter { it.isNotEmpty() }) {
+                if (sentences.size >= 3 || (sentences.isNotEmpty() && length + s.length > 320)) break
+                sentences += s; length += s.length
+            }
+            if (sentences.size >= 3 || length > 200) break
+        }
+        val summary = sentences.joinToString(" ").replace(Regex("\\s+"), " ").replace(Regex("\\s+([,.;:!?])"), "$1").trim()
+        if (summary.isBlank()) return "Respondi no chat."
+        val rest = plain.replace(Regex("\\s+"), " ").length - summary.length
+        return if (rest > 160) "$summary Os detalhes estão no chat." else summary
+    }
+
+    /** While the agent works, say briefly what it is doing, so the silence does not feel like a hang. */
+    private fun maybeSpeakProgress(session: VoiceConversation) {
+        if (!running() || session.speaking || session.transcribing || session.sending || session.paused) return
+        if (session.waiting.isEmpty() || conversationCapture?.heardSpeech == true || session.replies.isNotEmpty()) return
+        val now = System.currentTimeMillis()
+        val turn = allTurns().lastOrNull() ?: return
+        val step = turn.optJSONArray("items").objects().lastOrNull { it.str("type") !in setOf("userMessage", "agentMessage") }
+        val key = step?.let { it.str("type") + ":" + it.str("id") }.orEmpty()
+        val sinceLast = now - session.progressAt
+        if (sinceLast < 18_000 || (key == session.progressKey && sinceLast < 60_000)) return
+        val phrase = when (step?.str("type")) {
+            "commandExecution" -> "Estou rodando um comando."
+            "fileChange" -> step.optJSONArray("changes").objects().firstOrNull()?.str("path")?.substringAfterLast('/')
+                ?.substringBeforeLast('.')?.let { "Estou editando $it." } ?: "Estou editando arquivos."
+            "webSearch" -> "Estou pesquisando."
+            "mcpToolCall" -> "Estou usando uma ferramenta."
+            "plan" -> "Estou planejando os passos."
+            "reasoning" -> reasoningText(step).lines().firstOrNull { it.isNotBlank() }?.replace("**", "")?.trim()
+                ?.takeIf { it.length in 4..90 }?.let { "Ainda pensando: $it." } ?: "Ainda analisando."
+            else -> "Ainda trabalhando."
+        }
+        session.progressAt = now
+        session.progressKey = key
+        speakInConversation(session, phrase)
+    }
+
+    private fun checkVoiceReplies(completion: JSONObject? = null) {
+        val session = voiceConversation ?: return
+        val turns = listOfNotNull(completion) + allTurns()
+        val handled = session.handledTurns
+        val iterator = session.waiting.iterator()
+        while (iterator.hasNext()) {
+            val spoken = iterator.next()
+            val turn = turns.firstOrNull {
+                val id = it.str("id")
+                if (spoken.id.isNotEmpty()) id == spoken.id
+                else id !in spoken.existingTurns && id !in handled && it.optJSONArray("items").objects().any { item ->
+                    item.str("type") == "userMessage" && item.optJSONArray("content").objects().any { part ->
+                        part.str("text").trim() == spoken.text
+                    }
+                }
+            } ?: continue
+            val id = turn.str("id")
+            val status = turn.str("status")
+            if (status !in setOf("completed", "failed", "interrupted", "cancelled")) continue
+            val answer = turn.optJSONArray("items").objects()
+                .lastOrNull { it.str("type") == "agentMessage" && it.str("text").isNotBlank() }?.str("text")
+            if (status == "completed" && answer.isNullOrBlank() && id !in handled) continue
+            iterator.remove()
+            if (!handled.add(id)) continue
+            if (handled.size > 128) handled.remove(handled.first())
+            when {
+                status == "completed" && answer != null -> session.replies.addLast(spokenSummary(answer))
+                status == "failed" -> session.replies.addLast("A execução falhou. Veja os detalhes no chat.")
+            }
+        }
+        continueVoiceConversation(session)
+    }
+
     private fun startServerVoice(hold: Boolean) {
+        if (voiceConversation != null || conversationCapture != null) {
+            ui.toast("Encerre a conversa por voz para usar o ditado.")
+            return
+        }
         if (!::listenBar.isInitialized || tab != TAB_CHAT) return
+        clock.postDelayed({ pollEngines() }, 800)
         if (voiceStage != 0 || transcribingThread != null || voice.recording) { ui.toast("Aguarde a gravação atual terminar."); return }
         if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(android.Manifest.permission.RECORD_AUDIO), ASK_MIC_LIVE); return
         }
         stopSpeaking()
         voiceHoldMode = hold; voiceBaseText = composer.text.toString().trim(); voiceLastComposite = composer.text.toString()
-        voiceEdited = false; voiceAutoSendPending = false; voiceUploadError = ""; voiceSession = ""; voiceHint = ""
+        voiceEdited = false; voiceAutoSendPending = false; serverVoiceHasText = false; voiceHint = ""
+        val session = VoiceUploadSession()
         voiceThreadKey = draftKey()
         val s = VoiceStreamer(
             onChunk = { seq, wav, final ->
                 voiceUpload.execute {
-                    if (voiceUploadError.isNotEmpty()) return@execute
+                    if (session.closed || session.error.isNotEmpty()) return@execute
                     runCatching {
-                        val id = voiceSession.ifEmpty { error("Sem sessão de voz.") }
+                        val id = session.id.ifEmpty { error("Sem sessão de voz.") }
                         api.call("/api/voice/sessions/${enc(id)}/chunks", obj("seq" to seq, "mime" to "audio/wav", "final" to final,
                             "data" to android.util.Base64.encodeToString(wav, android.util.Base64.NO_WRAP)))
-                        if (final) api.call("/api/voice/sessions/${enc(id)}/finish", JSONObject())
-                    }.onFailure { voiceUploadError = it.message ?: "Falha ao enviar o áudio." }
+                        if (final && !session.closed) api.call("/api/voice/sessions/${enc(id)}/finish", JSONObject())
+                    }.onFailure { session.error = it.message ?: "Falha ao enviar o áudio." }
                 }
             },
             onLevel = { level -> runOnUiThread { if (::listenDot.isInitialized) { listenDot.scaleX = 1f + level * 1.5f; listenDot.scaleY = 1f + level * 1.5f } } },
             onPcm = { feedPreview(it) },
         )
         voiceUpload.execute {
-            runCatching { voiceSession = api.call("/api/voice/sessions", JSONObject()).str("id") }
-                .onFailure { voiceUploadError = it.message ?: "A transcrição no servidor está indisponível." }
+            if (session.closed) return@execute
+            runCatching { session.id = api.call("/api/voice/sessions", JSONObject()).str("id") }
+                .onFailure { session.error = it.message ?: "A transcrição no servidor está indisponível." }
         }
-        runCatching { s.start() }.onFailure { ui.toast("Não consegui usar o microfone: ${it.message}"); return }
+        voiceUploadSession = session
+        runCatching { s.start() }.onFailure {
+            closeVoiceSession()
+            ui.toast("Não consegui usar o microfone: ${it.message}")
+            return
+        }
         streamer = s
         voiceStage = 1; voiceStageSince = System.currentTimeMillis()
         startPreview()
-        listenBar.visibility = View.VISIBLE; composerRow.visibility = View.GONE
+        listenBar.visibility = View.VISIBLE; showComposerControls(false)
         listenLabel.text = if (hold) "Gravando · solte para ${if (prefs.getBoolean("holdSends", true)) "enviar" else "parar"}" else "Gravando · fale à vontade, toque em Concluir"
         window.decorView.keepScreenOn = true
         clock.removeCallbacks(voicePoll); clock.postDelayed(voicePoll, 900)
@@ -1842,15 +2513,14 @@ class MainActivity : Activity() {
         voiceStage = 2; voiceStageSince = System.currentTimeMillis()
         streamer?.stop()
         stopPreview()
-        if (streamer?.heardSpeech == false && (streamer?.elapsedMs ?: 0) < 1500) { cancelServerVoice(); ui.toast("Gravação curta demais."); return }
+        if (!serverVoiceHasText && streamer?.heardSpeech == false && (streamer?.elapsedMs ?: 0) < 1500) { cancelServerVoice(); ui.toast("Gravação curta demais."); return }
         listenLabel.text = "Transcrevendo o final…"
         setFinishing(true)
     }
 
     private fun cancelServerVoice() {
         streamer?.cancel(); streamer = null
-        val id = voiceSession
-        if (id.isNotEmpty()) worker.execute { runCatching { api.call("/api/voice/sessions/${enc(id)}", method = "DELETE") } }
+        closeVoiceSession()
         if (voiceStage in 1..2 && ::composer.isInitialized && draftKey() == voiceThreadKey) { composer.setText(voiceBaseText); composer.setSelection(composer.text.length) }
         endServerVoice()
     }
@@ -1859,28 +2529,39 @@ class MainActivity : Activity() {
         clock.removeCallbacks(voicePoll)
         setFinishing(false); setShimmer(false)
         stopPreview()
-        streamer = null; voiceStage = 0; voiceSession = ""; voiceAutoSendPending = false; voiceHint = ""
-        if (::listenBar.isInitialized) { listenBar.visibility = View.GONE; composerRow.visibility = View.VISIBLE }
+        streamer = null; voiceStage = 0; serverVoiceHasText = false; voiceAutoSendPending = false; voiceHint = ""
+        if (::listenBar.isInitialized) { listenBar.visibility = View.GONE; showComposerControls(true) }
         window.decorView.keepScreenOn = false
         updateLive()
     }
 
     private val voicePoll = object : Runnable {
         override fun run() {
-            if (voiceStage == 0) return
-            if (voiceUploadError.isNotEmpty()) { val m = voiceUploadError; cancelServerVoice(); HDialog(this@MainActivity).setTitle("Não consegui transcrever").setMessage("$m\n\nVocê pode usar o ditado do Google no menu de voz.").setPositiveButton("OK", null).show(); return }
+            val session = voiceUploadSession ?: return
+            val uploadError = session.error
+            if (uploadError.isNotEmpty()) {
+                if (voiceStage == 2 && serverVoiceHasText) {
+                    closeVoiceSession()
+                    endServerVoice()
+                    ui.toast("Transcrição interrompida. O texto disponível foi mantido.")
+                } else {
+                    cancelServerVoice()
+                    HDialog(this@MainActivity).setTitle("Não consegui transcrever").setMessage("$uploadError\n\nVocê pode usar o ditado do Google no menu de voz.").setPositiveButton("OK", null).show()
+                }
+                return
+            }
             val s = streamer
             if (voiceStage == 1 && s != null) {
                 val sec = s.elapsedMs / 1000
                 listenLabel.text = "${if (voiceHoldMode) "Solte para terminar" else "Gravando"} · ${sec / 60}:${"%02d".format(sec % 60)}"
                 if (s.elapsedMs >= VoiceStreamer.MAX_SECONDS * 1000L - 500) finishServerVoice()
             }
-            val id = voiceSession
+            val id = session.id
             if (id.isNotEmpty() && !voicePollBusy) {
                 voicePollBusy = true
                 worker.execute {
                     val data = runCatching { api.call("/api/voice/sessions/${enc(id)}") }.getOrNull()
-                    runOnUiThread { voicePollBusy = false; if (data != null && id == voiceSession) onVoiceSession(data) }
+                    runOnUiThread { voicePollBusy = false; if (data != null && voiceUploadSession === session) onVoiceSession(data) }
                 }
             }
             // Give up waiting on the accurate pass after a while: the live text stays.
@@ -1897,8 +2578,12 @@ class MainActivity : Activity() {
         }
         if (voiceEdited) return
         if (composer.text.toString() != voiceLastComposite) { voiceEdited = true; return }
+        voiceLastComposite = composite
         composer.setText(composite); composer.setSelection(composer.text.length)
-        voiceLastComposite = composer.text.toString()
+        if (voiceStage in 1..2) {
+            serverVoiceHasText = text.isNotBlank()
+            if (voiceStage == 2) setFinishing(true)
+        }
     }
 
     private fun onVoiceSession(data: JSONObject) {
@@ -1907,7 +2592,9 @@ class MainActivity : Activity() {
         when (voiceStage) {
             // The instant preview wins while it works; if it stopped, the server text takes over.
             1 -> if (text.isNotBlank() && (previewText().isBlank() || !previewHealthy)) putVoiceText(text)
-            2 -> if (data.optBoolean("finished") && pending == 0) {
+            2 -> if (!data.optBoolean("finished") || pending != 0) {
+                if (text.isNotBlank() && (previewText().isBlank() || !previewHealthy)) putVoiceText(text)
+            } else {
                 // The instant preview (phone recognizer) is usually better than the quick server pass:
                 // keep it on screen until the accurate pass arrives, instead of swapping in the quick text.
                 // Trust the preview only if it was still alive at the end and is not much shorter than
@@ -1925,7 +2612,7 @@ class MainActivity : Activity() {
                 // Live text is ready: hand the composer back while the accurate pass finishes.
                 voiceStage = 3; voiceStageSince = System.currentTimeMillis()
                 setFinishing(false); setShimmer(true)
-                listenBar.visibility = View.GONE; composerRow.visibility = View.VISIBLE; window.decorView.keepScreenOn = false
+                listenBar.visibility = View.GONE; showComposerControls(true); window.decorView.keepScreenOn = false
                 voiceHint = if (voiceAutoSendPending) "✨ Refinando antes de enviar… toque aqui ou em Enviar para mandar como está" else "✨ Refinando com o modelo preciso… toque aqui para manter o texto atual"
                 updateLive()
             }
@@ -1960,8 +2647,12 @@ class MainActivity : Activity() {
     }
 
     private fun closeVoiceSession() {
-        val id = voiceSession
-        if (id.isNotEmpty()) worker.execute { runCatching { api.call("/api/voice/sessions/${enc(id)}", method = "DELETE") } }
+        val session = voiceUploadSession ?: return
+        voiceUploadSession = null
+        session.closed = true
+        voiceUpload.execute {
+            if (session.id.isNotEmpty()) worker.execute { runCatching { api.call("/api/voice/sessions/${enc(session.id)}", method = "DELETE") } }
+        }
     }
 
     // ── Voice commands shared by both engines ──
@@ -2008,9 +2699,84 @@ class MainActivity : Activity() {
     private var dictationHeard = ""
     private var dictationHold = false
     private var dictationFinishing = false
+    private var liveDictationDraft = ""
     private var sentByVoice = ""
 
     @android.annotation.SuppressLint("ClickableViewAccessibility")
+    // ── Voice model load status (top of the composer) and typed-text review ──
+    private lateinit var engineStrip: LinearLayout
+    private var reviewButton: ImageButton? = null
+    private var reviewBusy = false
+    private var enginePollAt = 0L
+    private val enginePoll = Runnable { pollEngines() }
+
+    private fun pollEngines(warm: Boolean = false) {
+        clock.removeCallbacks(enginePoll)
+        if (!::engineStrip.isInitialized || isFinishing) return
+        worker.execute {
+            val data = runCatching { if (warm) api.call("/api/voice/warm", JSONObject()) else api.call("/api/voice/engines") }.getOrNull()
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                var loading = false
+                if (data != null) { loading = listOf("fast", "best").any { data.optJSONObject(it)?.optString("state") == "loading" }; drawEngines(data) }
+                if (NotifyService.appVisible) clock.postDelayed(enginePoll, if (loading) 1000L else 15000L)
+            }
+        }
+    }
+
+    private fun drawEngines(data: JSONObject) {
+        engineStrip.removeAllViews()
+        for ((key, label) in listOf("fast" to "Ao vivo", "best" to "Refino forte")) {
+            val e = data.optJSONObject(key) ?: JSONObject()
+            val state = e.optString("state", "off")
+            val pct = if (state == "loading") (e.optDouble("elapsedMs", 0.0) / e.optDouble("expectedMs", 1.0).coerceAtLeast(1.0) * 100).toInt().coerceIn(0, 95) else 0
+            val (color, note) = when (state) {
+                "loading" -> C.LAV to "$pct%"
+                "ready" -> C.GREEN to if (e.optBoolean("busy")) "trabalhando" else "pronto"
+                else -> C.TX3 to "em espera"
+            }
+            val chip = ui.column().apply {
+                background = ui.shape(Color.TRANSPARENT, 10, 1, C.LINE); setPadding(dp(8), dp(3), dp(8), dp(2))
+                contentDescription = "$label: $note"
+                setOnClickListener { haptic(); pollEngines(warm = true) }
+            }
+            val line = ui.row()
+            line.addView(ui.dot(color, 6), ui.lp(dp(6), dp(6), end = 5))
+            line.addView(ui.text("$label · $note", 10.5f, if (state == "off") C.TX3 else C.TX2).apply { maxLines = 1 }, ui.lp(WRAP, WRAP))
+            chip.addView(line, ui.lp(WRAP, WRAP))
+            if (state == "loading") chip.addView(ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+                max = 100; progress = pct; progressTintList = android.content.res.ColorStateList.valueOf(C.LAV); progressBackgroundTintList = android.content.res.ColorStateList.valueOf(C.LINE)
+            }, ui.lp(MATCH, dp(3), top = 2))
+            engineStrip.addView(chip, ui.lp(WRAP, WRAP, end = 6))
+        }
+    }
+
+    private fun reviewText() {
+        val source = composer.text.toString()
+        if (source.trim().length < 3) { ui.toast("Digite um texto para revisar."); return }
+        if (reviewBusy) return
+        reviewBusy = true; haptic()
+        reviewButton?.animate()?.alpha(0.5f)?.setDuration(150)?.start()
+        composer.animate().alpha(0.6f).setDuration(200).start()
+        worker.execute {
+            val result = runCatching { api.call("/api/local-tools/refine-text", obj("text" to source)) }
+            runOnUiThread {
+                reviewBusy = false; composer.animate().alpha(1f).setDuration(200).start(); reviewButton?.alpha = 1f
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                result.onFailure { ui.toast("Revisão: ${it.message ?: "falhou"}") }.onSuccess { data ->
+                    when {
+                        composer.text.toString() != source -> ui.toast("Você editou o texto durante a revisão; mantive a sua versão.")
+                        !data.optBoolean("changed") -> ui.toast("Nenhuma correção necessária.")
+                        else -> {
+                            composer.setText(data.optString("text")); composer.setSelection(composer.text.length)
+                            ui.snack("Texto revisado.", "Desfazer") { composer.setText(source); composer.setSelection(composer.text.length) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private fun micButton(): View {
         val button = ui.iconButton(R.drawable.ic_mic, "Voz: toque para ditar, segure para falar e enviar", C.TX2, bordered = false) {}
         var downAt = 0L
@@ -2037,6 +2803,10 @@ class MainActivity : Activity() {
     }
 
     private fun startLiveDictation(hold: Boolean) {
+        if (voiceConversation != null || conversationCapture != null) {
+            ui.toast("Encerre a conversa por voz para usar o ditado.")
+            return
+        }
         if (!::listenBar.isInitialized || tab != TAB_CHAT) return
         if (transcribingThread != null || voice.recording) { ui.toast("Aguarde a gravação atual terminar."); return }
         if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
@@ -2047,6 +2817,7 @@ class MainActivity : Activity() {
         recognizer?.destroy()
         dictationHold = hold; dictationFinishing = false; dictationHeard = ""
         dictationBase = composer.text.toString().trim()
+        liveDictationDraft = draftKey()
         val r = android.speech.SpeechRecognizer.createSpeechRecognizer(this)
         recognizer = r
         r.setRecognitionListener(object : android.speech.RecognitionListener {
@@ -2058,8 +2829,13 @@ class MainActivity : Activity() {
             override fun onBufferReceived(buffer: ByteArray?) {}
             override fun onEndOfSpeech() { listenLabel.text = "Processando…" }
             override fun onPartialResults(partial: Bundle?) {
+                if (recognizer !== r) return
                 val text = partial?.getStringArrayList(android.speech.SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
-                if (text.isNotBlank()) { dictationHeard = text; showDictation(text) }
+                if (text.isNotBlank()) {
+                    dictationHeard = text
+                    showDictation(text)
+                    if (dictationFinishing) setFinishing(true)
+                }
             }
             override fun onResults(results: Bundle?) {
                 if (recognizer !== r) return
@@ -2088,7 +2864,7 @@ class MainActivity : Activity() {
             putExtra(android.speech.RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, if (hold) 10_000L else 2500L)
             if (prefs.getBoolean("voiceOffline", false)) putExtra(android.speech.RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
         }
-        listenBar.visibility = View.VISIBLE; composerRow.visibility = View.GONE
+        listenBar.visibility = View.VISIBLE; showComposerControls(false)
         listenLabel.text = "Preparando o microfone…"
         window.decorView.keepScreenOn = true
         runCatching { r.startListening(intent) }.onFailure { closeListenBar(); ui.toast("Não consegui iniciar o ditado: ${it.message}") }
@@ -2117,10 +2893,12 @@ class MainActivity : Activity() {
     }
 
     private fun closeListenBar() {
-        recognizer?.destroy(); recognizer = null; dictationFinishing = false
+        val active = recognizer
+        recognizer = null; dictationFinishing = false
+        active?.destroy()
         setFinishing(false)
         if (!::listenBar.isInitialized) return
-        listenBar.visibility = View.GONE; composerRow.visibility = View.VISIBLE
+        listenBar.visibility = View.GONE; showComposerControls(true)
         window.decorView.keepScreenOn = false
     }
 
@@ -2143,23 +2921,68 @@ class MainActivity : Activity() {
     // ── Reading answers aloud ──
     private var tts: android.speech.tts.TextToSpeech? = null
     private var ttsReady = false
-    private fun speak(markdown: String, forceAndroid: Boolean = false) {
+    private var androidSpeechGeneration = 0
+
+    private fun speak(markdown: String, forceAndroid: Boolean = false, onDone: (() -> Unit)? = null) {
         val text = markdown.replace(Regex("```[\\s\\S]*?```"), " Há um bloco de código. ").replace(Regex("https?://\\S+"), " link ")
             .replace(Regex("`([^`]*)`"), "$1").replace(Regex("\\[([^\\]]+)]\\([^)]*\\)"), "$1")
             .replace(Regex("^[#>*\\-\\s]+", RegexOption.MULTILINE), "").replace("**", "").replace("*", "").trim()
-        if (text.isBlank()) return
-        if (!forceAndroid && useNaturalVoice()) { tts?.stop(); speakNatural(text) { speak(markdown, forceAndroid = true) }; return }
-        val go = {
+        if (text.isBlank()) { onDone?.invoke(); return }
+        if (onDone == null && voiceConversation != null) {
+            ui.toast("Encerre a conversa por voz para ouvir uma mensagem separadamente.")
+            return
+        }
+        if (!forceAndroid && useNaturalVoice()) {
+            androidSpeechGeneration++
             tts?.stop()
-            text.chunked(3500).forEachIndexed { i, part -> tts?.speak(part, if (i == 0) android.speech.tts.TextToSpeech.QUEUE_FLUSH else android.speech.tts.TextToSpeech.QUEUE_ADD, null, "answer-$i") }
+            speakNatural(text, onFail = { speak(markdown, forceAndroid = true, onDone = onDone) }, onDone = onDone)
+            return
+        }
+        val generation = ++androidSpeechGeneration
+        val go = {
+            val engine = tts
+            if (engine == null) onDone?.invoke()
+            else {
+                engine.stop()
+                val parts = text.chunked(3500)
+                val last = "answer-$generation-${parts.lastIndex}"
+                engine.setOnUtteranceProgressListener(object : android.speech.tts.UtteranceProgressListener() {
+                    override fun onStart(id: String?) = Unit
+                    override fun onDone(id: String?) { if (id == last) finish() }
+                    @Deprecated("Required by Android for older engines")
+                    override fun onError(id: String?) {
+                        if (id == last) runOnUiThread {
+                            if (generation == androidSpeechGeneration) {
+                                ui.toast("O Android não conseguiu reproduzir a resposta.")
+                                onDone?.invoke()
+                            }
+                        }
+                    }
+                    private fun finish() = runOnUiThread { if (generation == androidSpeechGeneration) onDone?.invoke() }
+                })
+                parts.forEachIndexed { i, part ->
+                    val outcome = engine.speak(part, if (i == 0) android.speech.tts.TextToSpeech.QUEUE_FLUSH else android.speech.tts.TextToSpeech.QUEUE_ADD, null, "answer-$generation-$i")
+                    if (i == parts.lastIndex && outcome != android.speech.tts.TextToSpeech.SUCCESS) onDone?.invoke()
+                }
+            }
         }
         if (tts != null && ttsReady) { go(); return }
+        tts?.shutdown()
         tts = android.speech.tts.TextToSpeech(this) { status ->
-            ttsReady = status == android.speech.tts.TextToSpeech.SUCCESS
-            if (ttsReady) { tts?.language = Locale("pt", "BR"); tts?.setSpeechRate(1.1f); go() } else ui.toast("Leitura em voz alta indisponível.")
+            clock.post {
+                if (generation != androidSpeechGeneration || isDestroyed) return@post
+                ttsReady = status == android.speech.tts.TextToSpeech.SUCCESS
+                if (ttsReady) {
+                    val portuguese = Locale.forLanguageTag("pt-BR")
+                    tts?.let { if (it.isLanguageAvailable(portuguese) >= 0) it.language = portuguese }
+                    tts?.setSpeechRate(1.1f)
+                    go()
+                }
+                else { ui.toast("Leitura em voz alta indisponível."); onDone?.invoke() }
+            }
         }
     }
-    private fun stopSpeaking() { tts?.stop(); stopNatural() }
+    private fun stopSpeaking() { androidSpeechGeneration++; tts?.stop(); stopNatural() }
     private fun speaking() = tts?.isSpeaking == true || naturalPlaying
 
     // ── Natural voice (Piper on the server), chunked so playback starts in about a second ──
@@ -2167,6 +2990,7 @@ class MainActivity : Activity() {
     private var naturalQueue: MutableList<String> = mutableListOf()
     private var naturalSession = 0
     private var naturalPlaying = false
+    private val naturalFiles = HashMap<Int, java.io.File>()
 
     private fun useNaturalVoice() = prefs.getString("ttsEngine", "natural") == "natural"
 
@@ -2184,32 +3008,41 @@ class MainActivity : Activity() {
         return out
     }
 
-    private fun speakNatural(text: String, onFail: () -> Unit) {
+    private fun speakNatural(text: String, onFail: () -> Unit, onDone: (() -> Unit)? = null) {
         stopNatural()
         val session = ++naturalSession
         naturalQueue = speechChunks(text).take(60).toMutableList()
         naturalPlaying = true
-        val files = HashMap<Int, java.io.File>()
+        val files = naturalFiles
         val total = naturalQueue.size
+        val fetching = mutableMapOf<Int, MutableList<(java.io.File?) -> Unit>>()
         var lastError = ""
         fun fetch(index: Int, then: (java.io.File?) -> Unit) {
             if (index >= total) { then(null); return }
             files[index]?.let { then(it); return }
+            fetching[index]?.let { it.add(then); return }
+            fetching[index] = mutableListOf(then)
             val chunk = naturalQueue[index]
             worker.execute {
                 val file = runCatching {
                     val bytes = api.bytes("/api/tts?text=${enc(chunk)}")
                     java.io.File(cacheDir, "tts-$session-$index.ogg").apply { writeBytes(bytes) }
                 }.onFailure { lastError = it.message ?: "falha de conexão" }.getOrNull()
-                runOnUiThread { if (session == naturalSession) { if (file != null) files[index] = file; then(file) } else file?.delete() }
+                runOnUiThread {
+                    val callbacks = fetching.remove(index).orEmpty()
+                    if (session == naturalSession) {
+                        if (file != null) files[index] = file
+                        callbacks.forEach { it(file) }
+                    } else file?.delete()
+                }
             }
         }
         fun play(index: Int) {
             if (session != naturalSession) return
-            if (index >= total) { naturalPlaying = false; return }
+            if (index >= total) { naturalPlaying = false; onDone?.invoke(); return }
             fetch(index) { file ->
                 if (session != naturalSession) return@fetch
-                if (file == null) { naturalPlaying = false; if (index == 0) { ui.toast("Voz natural indisponível ($lastError). Usando a voz do Android."); onFail() } else ui.toast("A voz natural parou no meio. Tente de novo."); return@fetch }
+                if (file == null) { naturalPlaying = false; if (index == 0) { ui.toast("Voz natural indisponível ($lastError). Usando a voz do Android."); onFail() } else { ui.toast("A voz natural parou no meio. Tente de novo."); onDone?.invoke() }; return@fetch }
                 fetch(index + 1) {} // prefetch the next part while this one plays
                 val player = android.media.MediaPlayer()
                 naturalPlayer = player
@@ -2217,9 +3050,27 @@ class MainActivity : Activity() {
                     player.setAudioAttributes(android.media.AudioAttributes.Builder().setUsage(android.media.AudioAttributes.USAGE_MEDIA).setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH).build())
                     player.setDataSource(file.absolutePath)
                     player.setOnCompletionListener { it.release(); file.delete(); if (naturalPlayer === it) naturalPlayer = null; play(index + 1) }
-                    player.setOnErrorListener { p, what, extra -> p.release(); naturalPlaying = false; ui.toast("O celular não tocou o áudio (erro $what/$extra)."); true }
-                    player.prepare(); player.start()
-                }.onFailure { player.release(); naturalPlaying = false; if (index == 0) { ui.toast("O celular não abriu o áudio da voz natural (${it.message}). Usando a voz do Android."); onFail() } }
+                    player.setOnErrorListener { p, what, extra ->
+                        p.release(); file.delete()
+                        if (naturalPlayer === p) naturalPlayer = null
+                        if (session == naturalSession) {
+                            naturalPlaying = false
+                            if (index == 0) onFail()
+                            else { ui.toast("O celular não tocou o áudio (erro $what/$extra)."); onDone?.invoke() }
+                        }
+                        true
+                    }
+                    player.setOnPreparedListener {
+                        if (session != naturalSession) return@setOnPreparedListener
+                        runCatching { it.start() }.onFailure {
+                            player.release(); file.delete(); naturalPlayer = null; naturalPlaying = false
+                            if (index == 0) onFail() else onDone?.invoke()
+                        }
+                    }
+                    player.prepareAsync()
+                }.onFailure { player.release(); file.delete(); naturalPlayer = null; naturalPlaying = false
+                    if (index == 0) { ui.toast("O celular não abriu o áudio da voz natural (${it.message}). Usando a voz do Android."); onFail() }
+                    else onDone?.invoke() }
             }
         }
         play(0)
@@ -2230,6 +3081,8 @@ class MainActivity : Activity() {
         naturalPlaying = false
         naturalPlayer?.let { runCatching { it.stop() }; it.release() }
         naturalPlayer = null
+        naturalFiles.values.forEach { it.delete() }
+        naturalFiles.clear()
     }
 
     // ── Meaning-based search results (rendered under a list of conversations) ──
@@ -2361,6 +3214,10 @@ class MainActivity : Activity() {
     }
 
     private fun startRecording() {
+        if (voiceConversation != null || conversationCapture != null) {
+            ui.toast("Encerre a conversa por voz para usar o ditado.")
+            return
+        }
         val pending = java.io.File(prefs.getString("pendingVoicePath", "").orEmpty())
         if (pending.isFile && pending.parentFile == cacheDir) { ui.toast("Retome ou descarte o áudio pendente antes de gravar outro."); return }
         if (transcribingThread != null) { ui.toast("Aguarde a transcrição terminar."); return }
@@ -2372,10 +3229,16 @@ class MainActivity : Activity() {
         clock.post(meter)
     }
 
+    private fun showComposerControls(show: Boolean) {
+        val visibility = if (show) View.VISIBLE else View.GONE
+        composerRow.visibility = visibility
+        sendButton?.visibility = visibility
+    }
+
     private fun showRecording(on: Boolean) {
         if (!::recordingBar.isInitialized) return
         recordingBar.visibility = if (on) View.VISIBLE else View.GONE
-        composerRow.visibility = if (on) View.GONE else View.VISIBLE
+        showComposerControls(!on)
         composer.visibility = if (on) View.GONE else View.VISIBLE
         composerHint.visibility = if (on) View.VISIBLE else if (running()) View.VISIBLE else View.GONE
         composerHint.text = if (on) "Gravando · toque em Parar e transcrever ao terminar" else "Em execução · Enviar coloca na fila; Orientar altera a execução atual"
@@ -2442,6 +3305,15 @@ class MainActivity : Activity() {
         if (requestCode == ASK_NOTIFY) {
             if (grantResults.firstOrNull() == android.content.pm.PackageManager.PERMISSION_GRANTED) setNotifications(true)
             else { prefs.edit().putBoolean("notifications", false).apply(); ui.toast("Sem permissão de notificações. Libere em Configurações › Apps › Codex Harness.") }
+            return
+        }
+        if (requestCode == ASK_MIC_CONVERSATION) {
+            val key = conversationPermissionKey
+            conversationPermissionKey = null
+            if (key != null && tab == TAB_CHAT && key == draftKey()) {
+                if (grantResults.firstOrNull() == android.content.pm.PackageManager.PERMISSION_GRANTED) startVoiceConversation()
+                else ui.toast("Sem acesso ao microfone.")
+            }
             return
         }
         if (requestCode == ASK_MIC_LIVE) {
@@ -2751,11 +3623,13 @@ class MainActivity : Activity() {
     private var bgSeq = 0
     private var tray: LinearLayout? = null
 
-    private fun startJob(title: String): BgJob {
+    private fun startJob(title: String, announce: Boolean = true): BgJob {
         val job = BgJob(++bgSeq, title)
         synchronized(bgJobs) { bgJobs.add(job) }
-        haptic()
-        ui.toast("$title em segundo plano — pode continuar usando o app.")
+        if (announce) {
+            haptic()
+            ui.toast("$title em segundo plano — pode continuar usando o app.")
+        }
         refreshTray()
         return job
     }
@@ -3398,7 +4272,7 @@ class MainActivity : Activity() {
         if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(android.Manifest.permission.RECORD_AUDIO), ASK_MIC); ui.toast("Libere o microfone e toque de novo em Gravar ata."); return
         }
-        if (minutesStreamer != null || voiceActive() || voice.recording) { ui.toast("Já existe uma gravação em andamento."); return }
+        if (minutesStreamer != null || voiceActive() || voice.recording || voiceConversation != null || conversationCapture != null) { ui.toast("Já existe uma gravação em andamento."); return }
         stopSpeaking()
         fullscreen { frame, dialog ->
             dialog.setCancelable(false)

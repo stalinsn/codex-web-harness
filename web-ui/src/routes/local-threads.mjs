@@ -22,12 +22,12 @@ export function localContextUsage(record, chat, threadId) {
   if (!accountId) return null;
   const account = chat.accounts.registry.get(accountId);
   if (!account) return null;
-  if (account.provider !== 'codex') return chat.contextSnapshot?.(threadId, record) ?? null;
+  if (account.provider !== 'codex') return chat.contextSnapshot?.(threadId, record, accountId) ?? null;
   const sessionId = running ? running.sessionId : record.sessions?.[accountId];
   if (!sessionId) return null;
   const home = account.primary ? chat.accounts.primaryCodex.codexHome : account.dir;
   const server = chat.accounts.codexServers.get(home);
-  return server?.threadContextUsage.get(sessionId) || null;
+  return server?.threadContextUsage.get(sessionId) || chat.codexContextSnapshot?.(threadId, accountId, sessionId, record) || null;
 }
 
 export function registerLocalThreadRoutes(router, { localThreads: store, providerChat: chat, codex, orchestrator, localTools }) {

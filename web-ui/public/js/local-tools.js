@@ -4,10 +4,10 @@
 // Everything runs on the VPS (no AI credits). The module decorates the existing UI.
 import { api } from './api.js';
 import { PREFIX } from './config.js';
-import { addFiles } from './composer.js';
-import { $, toast } from './dom.js';
+import { addFiles, steerMessage, submitMessage } from './composer.js';
+import { $, installIcons, toast } from './dom.js';
 import { markdown } from './markdown.js';
-import { state } from './state.js';
+import { state, voice as recording } from './state.js';
 
 const esc = (value) => String(value ?? '').replace(/[&<>"']/gu, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -63,7 +63,7 @@ async function attachUrl(url, name) {
 }
 
 // ───────────────────────── Natural voice ─────────────────────────
-const voice = { session: 0, audio: null, playing: false, button: null };
+const voice = { session: 0, audio: null, playing: false, button: null, release: null, speech: null };
 
 function speechChunks(text) {
   const sentences = text.split(/(?<=[.!?…:;])\s+|\n+/u).map((s) => s.trim()).filter(Boolean);
@@ -85,30 +85,59 @@ function plainForSpeech(md) {
 function stopSpeaking() {
   voice.session += 1; voice.playing = false;
   if (voice.audio) { voice.audio.pause(); voice.audio = null; }
+  if (voice.speech) { window.speechSynthesis.cancel(); voice.speech = null; }
+  voice.release?.();
+  voice.release = null;
   if (voice.button) { voice.button.textContent = '🔊 Ouvir'; voice.button = null; }
 }
 
 async function speak(md, btn) {
+  if (btn && liveConversation) { toast('Encerre a conversa por voz para ouvir uma mensagem separadamente.'); return; }
   if (voice.playing && voice.button === btn) { stopSpeaking(); return; }
   stopSpeaking();
   const text = plainForSpeech(md); if (!text) return;
   const session = voice.session; voice.playing = true; voice.button = btn; if (btn) btn.textContent = '■ Parar';
   const parts = speechChunks(text);
-  const fetchPart = (i) => i < parts.length ? fetch(`${PREFIX}/api/tts?text=${encodeURIComponent(parts[i])}`, { credentials: 'same-origin' }).then((r) => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.blob(); }) : null;
+  const fetchPart = (i) => i < parts.length ? fetch(`${PREFIX}/api/tts?text=${encodeURIComponent(parts[i])}`, { credentials: 'same-origin' })
+    .then((response) => response.ok ? response.blob() : null).catch(() => null) : null;
   let next = fetchPart(0);
-  for (let i = 0; i < parts.length && session === voice.session; i += 1) {
-    let blob;
-    try { blob = await next; } catch (error) {
-      if (i === 0 && 'speechSynthesis' in window) { toast(`Voz natural indisponível (${error.message}); usando a do navegador.`); const u = new SpeechSynthesisUtterance(text); u.lang = 'pt-BR'; speechSynthesis.speak(u); }
+  try {
+    for (let i = 0; i < parts.length && session === voice.session; i += 1) {
+      const blob = await next;
+      if (session !== voice.session) return;
+      let played = false;
+      if (blob) {
+        next = fetchPart(i + 1);
+        const url = URL.createObjectURL(blob);
+        const audio = new Audio(url);
+        voice.audio = audio;
+        try {
+          played = await new Promise((resolve) => {
+            voice.release = () => resolve(false);
+            audio.onended = () => resolve(true);
+            audio.onerror = voice.release;
+            audio.play().catch(voice.release);
+          });
+        } finally { URL.revokeObjectURL(url); }
+      }
+      if (session !== voice.session) return;
+      if (played) continue;
+      if (!('speechSynthesis' in window)) { toast('Leitura em voz alta indisponível.', 'error'); break; }
+      await new Promise((resolve) => {
+        const utterance = new SpeechSynthesisUtterance(parts.slice(i).join(' '));
+        utterance.lang = 'pt-BR';
+        utterance.onend = resolve;
+        utterance.onerror = (event) => {
+          if (session === voice.session) toast(`O navegador não conseguiu ler a resposta (${event.error}).`, 'error');
+          resolve();
+        };
+        voice.speech = utterance;
+        voice.release = resolve;
+        window.speechSynthesis.speak(utterance);
+      });
       break;
     }
-    next = fetchPart(i + 1); // prefetch while this part plays
-    const url = URL.createObjectURL(blob);
-    const audio = new Audio(url); voice.audio = audio;
-    await new Promise((resolve) => { audio.onended = resolve; audio.onerror = resolve; audio.play().catch(resolve); });
-    URL.revokeObjectURL(url);
-  }
-  if (session === voice.session) stopSpeaking();
+  } finally { if (session === voice.session) stopSpeaking(); }
 }
 
 // ───────────────────────── Answer actions ─────────────────────────
@@ -253,12 +282,15 @@ function generateDialog() {
 
 // ───────────────────────── Streaming recorder (PCM 16 kHz → WAV chunks at pauses) ─────────────────────────
 class StreamRecorder {
-  constructor({ onChunk, onLevel = () => {}, maxSeconds = 15 * 60 }) {
-    Object.assign(this, { onChunk, onLevel, maxSeconds });
-    this.buffer = []; this.samples = 0; this.seq = 0; this.silentMs = 0; this.noise = 300; this.elapsed = 0; this.heard = false;
+  constructor({ onChunk, onLevel = () => {}, onSpeech = null, maxSeconds = 15 * 60, turnPause = 0 }) {
+    Object.assign(this, { onChunk, onLevel, onSpeech, maxSeconds, turnPause });
+    this.strict = false;
+    this.voicedMs = 0;
+    this.buffer = []; this.samples = 0; this.seq = 0; this.silentMs = 0; this.noise = turnPause ? 90 : 300; this.elapsed = 0; this.heard = false;
   }
   async start() {
     this.stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 } });
+    if (this.stopped) { this.#close(); return; }
     this.ctx = new AudioContext();
     const source = this.ctx.createMediaStreamSource(this.stream);
     this.node = this.ctx.createScriptProcessor(4096, 1, 1);
@@ -270,14 +302,26 @@ class StreamRecorder {
       for (let i = 0; i < out.length; i += 1) { const v = Math.max(-1, Math.min(1, input[Math.floor(i * ratio)])); out[i] = v * 32767; sum += out[i] * out[i]; }
       const rms = Math.sqrt(sum / Math.max(1, out.length));
       this.noise = rms < this.noise ? this.noise * 0.9 + rms * 0.1 : this.noise * 0.995 + rms * 0.005;
-      const speaking = rms > Math.max(400, this.noise * 2.5);
+      // While the app talks, demand louder and longer speech so its own voice does not count as the user's.
+      const loud = this.strict && !this.heard;
+      const speaking = rms > (!this.turnPause ? Math.max(400, this.noise * 2.5) : loud ? Math.max(700, this.noise * 3.5) : Math.max(120, this.noise * 2.2));
       const ms = (out.length / 16000) * 1000;
-      if (speaking) { this.silentMs = 0; this.heard = true; } else this.silentMs += ms;
+      if (speaking) {
+        this.silentMs = 0;
+        this.voicedMs += ms;
+        const was = this.heard;
+        this.heard = this.voicedMs >= (this.turnPause ? (loud ? 500 : 300) : 0);
+        if (this.heard && !was) { try { this.onSpeech?.(); } catch { /* ignore */ } }
+      } else this.silentMs += ms;
+      if (this.turnPause && !this.heard && this.silentMs >= 500) {
+        this.voicedMs = 0;
+        if (this.samples > 32000) { this.buffer = []; this.samples = 0; } // drop leading silence
+      }
       this.elapsed += ms; this.onLevel(Math.min(1, rms / 6000));
       this.buffer.push(out); this.samples += out.length;
       const seconds = this.samples / 16000;
-      if ((seconds >= 4 && this.silentMs >= 450) || seconds >= 25) this.#flush(false);
-      if (this.elapsed >= this.maxSeconds * 1000) this.stop();
+      if (!this.turnPause && ((seconds >= 4 && this.silentMs >= 450) || seconds >= 25)) this.#flush(false);
+      if (this.elapsed >= this.maxSeconds * 1000 || (this.turnPause && this.heard && this.silentMs >= this.turnPause)) this.stop();
     };
     source.connect(this.node); this.node.connect(this.ctx.destination);
   }
@@ -302,11 +346,11 @@ function wav(pcm) {
 }
 
 function voiceSession() {
-  const s = { id: '', error: '', sent: 0, queue: Promise.resolve() };
+  const s = { id: '', error: '', sent: 0, queue: Promise.resolve(), closed: false };
   s.ready = api('/api/voice/sessions', { method: 'POST', body: '{}' }).then((r) => { s.id = r.id; }).catch((e) => { s.error = e.message; });
   s.send = (seq, blob, final) => {
     s.queue = s.queue.then(async () => {
-      await s.ready; if (s.error || !s.id) return;
+      await s.ready; if (s.error || !s.id || s.closed) return;
       try {
         await api(`/api/voice/sessions/${s.id}/chunks`, { method: 'POST', body: JSON.stringify({ seq, final, mime: 'audio/wav', data: await blobToBase64(blob) }) });
         if (final) await api(`/api/voice/sessions/${s.id}/finish`, { method: 'POST', body: '{}' });
@@ -315,8 +359,365 @@ function voiceSession() {
     });
   };
   s.poll = () => (s.id ? api(`/api/voice/sessions/${s.id}`) : Promise.resolve(null));
-  s.close = () => { if (s.id) api(`/api/voice/sessions/${s.id}`, { method: 'DELETE' }).catch(() => {}); };
+  s.close = () => {
+    if (s.closed) return;
+    s.closed = true;
+    s.ready.then(() => { if (s.id) api(`/api/voice/sessions/${s.id}`, { method: 'DELETE' }).catch(() => {}); });
+  };
   return s;
+}
+
+// ───────────────────────── Voice conversation ─────────────────────────
+// Panel in place of the composer. The mic stays open (echo-cancelled) while the app talks,
+// so speaking over the answer interrupts it. Replies are spoken as a short summary; the full text stays in the chat.
+let liveConversation = null;
+const STOP_WORDS = new Set(['para', 'pare', 'parar', 'espera', 'espere', 'peraí', 'pera', 'chega', 'silêncio', 'ok', 'tá bom', 'ta bom', 'beleza', 'obrigado', 'valeu']);
+
+function conversationWho() {
+  const active = state.busy && state.historyTurns.findLast((turn) => turn.id === state.activeTurnId)?.account?.label;
+  return active || state.accounts.find((account) => account.id === state.chatAccountId)?.label || 'Agente';
+}
+
+function showConversationVoice() {
+  const session = liveConversation;
+  const active = Boolean(session);
+  $('#conversationVoiceStart').hidden = active;
+  $('#conversationVoiceBar').hidden = !active;
+  $('#conversationVoiceActive').hidden = !active;
+  $('#conversationVoiceBar').closest('.composer-wrap')?.classList.toggle('voice-mode', active);
+  if (!session) return;
+  const who = conversationWho();
+  const hearing = session.recorder?.heard && !session.speaking;
+  const label = session.speaking ? 'Falando'
+    : hearing ? 'Ouvindo você…'
+      : session.transcribing ? 'Entendendo…'
+        : session.sending ? 'Enviando…'
+          : session.paused ? 'Microfone pausado'
+            : !session.recorder || session.starting ? 'Preparando microfone…'
+              : state.busy || session.waiting.size ? 'Trabalhando · pode falar' : 'Pode falar';
+  session.mode = session.speaking ? 'speaking' : session.paused ? 'idle'
+    : session.transcribing || session.sending || state.busy ? 'thinking' : session.recorder ? 'listening' : 'idle';
+  const set = (selector, value) => { const el = $(selector); if (el.textContent !== value) el.textContent = value; };
+  set('#conversationVoiceTitle', who);
+  set('#conversationVoiceStatus', label);
+  set('#conversationVoiceCaption', session.caption || '');
+  $('#conversationVoiceCaption').hidden = !session.caption;
+  set('#conversationVoicePause', session.paused ? '🎙' : '❚❚');
+  set('#conversationVoicePauseLabel', session.paused ? 'Retomar' : 'Pausar');
+  const interrupt = Boolean(session.speaking || session.replies.length);
+  $('#conversationVoiceSpeak').hidden = !interrupt;
+  $('#conversationVoiceSend').hidden = interrupt;
+  $('#conversationVoiceSend').classList.toggle('waiting', !session.recorder || session.starting);
+  set('#conversationVoiceMainLabel', interrupt ? 'Interromper' : 'Enviar agora');
+}
+
+function drawWave(session) {
+  const canvas = $('#conversationVoiceWave');
+  if (!canvas || liveConversation !== session) return;
+  const size = Math.round(canvas.clientWidth * devicePixelRatio);
+  if (canvas.width !== size) { canvas.width = size; canvas.height = size; }
+  const ctx = canvas.getContext('2d');
+  const t = performance.now() / 1000; const c = size / 2; const base = size * 0.26;
+  const mode = session.mode || 'idle';
+  const target = mode === 'listening' ? Math.min(1, (session.level || 0) * 2.6)
+    : mode === 'speaking' ? 0.35 + 0.25 * ((Math.sin(t * 7) + Math.sin(t * 4.3)) / 2 + 0.5)
+      : mode === 'thinking' ? 0.12 + 0.06 * Math.sin(t * 2.2) : 0.05 * Math.sin(t * 1.4) + 0.05;
+  session.smooth = (session.smooth || 0) + (target - (session.smooth || 0)) * 0.22;
+  const r = base * (1 + session.smooth * 0.32);
+  ctx.clearRect(0, 0, size, size);
+  const halo = r * (1.55 + session.smooth * 0.4);
+  let g = ctx.createRadialGradient(c, c, 0, c, c, halo);
+  g.addColorStop(0, `rgba(151,169,255,${mode === 'idle' ? 0.24 : 0.43})`); g.addColorStop(1, 'rgba(151,169,255,0)');
+  ctx.fillStyle = g; ctx.beginPath(); ctx.arc(c, c, halo, 0, Math.PI * 2); ctx.fill();
+  g = ctx.createRadialGradient(c - r * 0.35, c - r * 0.4, 0, c - r * 0.35, c - r * 0.4, r * 1.5);
+  g.addColorStop(0, '#eef1ff'); g.addColorStop(0.35, '#97a9ff'); g.addColorStop(0.85, '#7f9cff'); g.addColorStop(1, '#6a82e8');
+  ctx.globalAlpha = mode === 'idle' ? 0.67 : 1;
+  ctx.fillStyle = g; ctx.beginPath(); ctx.arc(c, c, r, 0, Math.PI * 2); ctx.fill();
+  ctx.globalAlpha = 1;
+  if (mode === 'thinking') {
+    ctx.save(); ctx.translate(c, c); ctx.rotate((t * 220 % 360) * Math.PI / 180);
+    ctx.lineWidth = r * 0.07; ctx.lineCap = 'round';
+    for (let i = 0; i < 30; i += 1) {
+      ctx.strokeStyle = `rgba(151,169,255,${i / 30})`;
+      ctx.beginPath(); ctx.arc(0, 0, r * 1.28, (i * 10) * Math.PI / 180, ((i + 1) * 10) * Math.PI / 180); ctx.stroke();
+    }
+    ctx.restore();
+  } else if (mode !== 'idle') {
+    ctx.lineWidth = r * 0.04;
+    for (let i = 0; i < 2; i += 1) {
+      const p = (t * 0.9 + i * 0.5) % 1;
+      const a = (1 - p) * (mode === 'speaking' ? 0.6 : 0.35 * (0.3 + session.smooth));
+      ctx.strokeStyle = `rgba(151,169,255,${a})`;
+      ctx.beginPath(); ctx.arc(c, c, r * (1.05 + p * 0.6), 0, Math.PI * 2); ctx.stroke();
+    }
+  }
+  session.frame = requestAnimationFrame(() => drawWave(session));
+}
+
+function stopConversationVoice() {
+  const session = liveConversation;
+  if (!session) return;
+  liveConversation = null;
+  clearInterval(session.timer);
+  cancelAnimationFrame(session.frame);
+  session.recorder?.cancel();
+  session.upload?.close();
+  if (session.speaking) stopSpeaking();
+  showConversationVoice();
+}
+
+function currentVoiceConversation(session) {
+  return liveConversation === session && $('#authScreen').hidden && session.draft === state.draftQueueGroupId &&
+    (session.sending || (session.thread === state.selectedThreadId && (session.thread || session.cwd === state.cwd)));
+}
+
+/** The opening of the answer (usually its summary), without links, paths or code. */
+export function spokenSummary(md) {
+  const plain = String(md || '').replace(/```[\s\S]*?```/g, '\n\n')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1').replace(/https?:\/\/\S+/g, '')
+    .replace(/`([^`]*)`/g, (_m, v) => (v.includes('/') || v.length > 40 ? '' : v))
+    .replace(/^\s*\|.*\|\s*$/gm, '').replace(/(?:~|\.{0,2})\/[\w./-]+/g, '')
+    .replace(/^#+\s*/gm, '').replace(/\*\*|__/g, '');
+  const sentences = []; let length = 0;
+  for (const paragraph of plain.split(/\n\s*\n/).map((p) => p.trim()).filter(Boolean)) {
+    const line = paragraph.split('\n').map((l) => l.replace(/^\s*([-*•]|\d+[.)])\s+/, '').trim()).join(' ');
+    for (const s of line.split(/(?<=[.!?…])\s+/).map((x) => x.trim()).filter(Boolean)) {
+      if (sentences.length >= 3 || (sentences.length && length + s.length > 320)) break;
+      sentences.push(s); length += s.length;
+    }
+    if (sentences.length >= 3 || length > 200) break;
+  }
+  const summary = sentences.join(' ').replace(/\s+/g, ' ').replace(/\s+([,.;:!?])/g, '$1').trim();
+  if (!summary) return 'Respondi no chat.';
+  return plain.replace(/\s+/g, ' ').length - summary.length > 160 ? `${summary} Os detalhes estão no chat.` : summary;
+}
+
+function collectSpokenReplies(session) {
+  if (state.historyThreadId !== session.thread) return;
+  for (const sent of [...session.waiting]) {
+    const turn = state.historyTurns.find((candidate) => sent.id ? candidate.id === sent.id :
+      !sent.existing.has(candidate.id) && !session.handled.has(candidate.id) && candidate.items?.some((item) =>
+        item.type === 'userMessage' && item.content?.some((part) => part.text?.trim() === sent.text)));
+    const status = typeof turn?.status === 'string' ? turn.status : turn?.status?.type;
+    if (!['completed', 'failed', 'interrupted', 'cancelled'].includes(status)) continue;
+    const answer = status === 'completed' && turn.items?.findLast((item) => item.type === 'agentMessage' && item.text?.trim());
+    if (status === 'completed' && !answer && !session.handled.has(turn.id)) continue;
+    session.waiting.delete(sent);
+    if (session.handled.has(turn.id)) continue;
+    session.handled.add(turn.id);
+    if (session.handled.size > 128) session.handled.delete(session.handled.values().next().value);
+    if (answer) session.replies.push(spokenSummary(answer.text));
+    else if (status === 'failed') session.replies.push('A execução falhou. Veja os detalhes no chat.');
+  }
+}
+
+function turnCue() {
+  try {
+    const ctx = new AudioContext(); const osc = ctx.createOscillator(); const gain = ctx.createGain();
+    osc.frequency.value = 880; gain.gain.setValueAtTime(0.08, ctx.currentTime); gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.12);
+    osc.connect(gain).connect(ctx.destination); osc.start(); osc.stop(ctx.currentTime + 0.13);
+    setTimeout(() => ctx.close().catch(() => {}), 400);
+  } catch { /* sem áudio */ }
+  navigator.vibrate?.(30);
+}
+
+async function transcribeSpokenTurn(session, wavBlob) {
+  const upload = voiceSession();
+  session.upload = upload;
+  session.transcribing = true;
+  showConversationVoice();
+  try {
+    upload.send(0, wavBlob, true);
+    await upload.queue;
+    const deadline = Date.now() + 45_000;
+    let result;
+    while (currentVoiceConversation(session) && Date.now() < deadline) {
+      if (upload.error) throw new Error(upload.error);
+      result = await upload.poll();
+      if (result?.finished && result.pending === 0) break;
+      await sleep(300);
+    }
+    if (!currentVoiceConversation(session)) return;
+    if (!result?.finished || result.pending !== 0) throw new Error('A transcrição demorou demais.');
+    const text = result.text?.trim();
+    if (!text && result.errors?.length) throw new Error(result.errors.join('\n'));
+    session.transcribing = false;
+    if (!text) { session.caption = 'Não entendi. Pode repetir?'; return; }
+    const bare = text.toLowerCase().replace(/[^\p{L} ]/gu, '').trim();
+    if (STOP_WORDS.has(bare)) { session.caption = ''; return; }
+    session.caption = `Você: ${text}`;
+    const sent = { text, id: '', existing: new Set(state.historyTurns.map((turn) => turn.id)) };
+    session.sending = true;
+    showConversationVoice();
+    const options = {
+      textOverride: text, filesOverride: [], preserveComposer: true, focusComposer: false,
+      canApplyResult: () => session.draft === state.draftQueueGroupId &&
+        (!session.thread || session.thread === state.selectedThreadId),
+      onAccepted(result) {
+        session.thread = result.threadId || session.thread;
+        sent.id = result.turnId || result.turn?.id || '';
+        session.waiting.add(sent);
+        if (session.waiting.size > 64) session.waiting.delete(session.waiting.values().next().value);
+        if (result.queued) session.caption = 'Na fila: entra quando a execução atual terminar.';
+        session.progressAt = Date.now(); session.progressKey = '';
+      },
+    };
+    const active = state.historyTurns.findLast((turn) => turn.id === state.activeTurnId);
+    const activeAccount = active?.account?.id || (session.thread?.startsWith('ext-') ? state.selectedThread?.accountId : 'codex');
+    const steer = session.thread && state.busy && activeAccount === state.chatAccountId;
+    const ok = steer ? await steerMessage(undefined, { ...options, fallbackToTurn: true })
+      : await submitMessage(undefined, { ...options, allowVoice: true });
+    if (ok && steer && !session.caption.startsWith('Na fila')) session.caption = 'Orientação enviada à execução atual.';
+    if (!ok && liveConversation === session) {
+      stopConversationVoice();
+      const { el, body } = dialog('Não consegui enviar a fala');
+      const transcript = document.createElement('textarea');
+      transcript.readOnly = true;
+      transcript.value = text;
+      transcript.setAttribute('aria-label', 'Transcrição');
+      body.append(transcript, button('Fechar', () => el.close()));
+    }
+  } catch (error) {
+    if (liveConversation === session) { stopConversationVoice(); toast(error.message, 'error'); }
+  } finally {
+    upload.close();
+    session.sending = false;
+    session.transcribing = false;
+    session.upload = null;
+  }
+}
+
+function speakInConversation(session, text) {
+  session.speaking = true;
+  session.caption = text;
+  if (session.recorder) session.recorder.strict = true;
+  const generation = ++session.playback;
+  showConversationVoice();
+  speak(text, null).catch((error) => toast(error.message, 'error')).finally(() => {
+    if (liveConversation !== session || generation !== session.playback) return;
+    session.speaking = false;
+    if (session.recorder) session.recorder.strict = false;
+    maintainVoiceConversation(session);
+  });
+}
+
+function interruptVoiceReply(session) {
+  session.replies = [];
+  session.playback += 1;
+  if (session.speaking) { stopSpeaking(); session.speaking = false; }
+  if (session.recorder) session.recorder.strict = false;
+  maintainVoiceConversation(session);
+}
+
+/** While the agent works, say briefly what it is doing. */
+function maybeSpeakProgress(session) {
+  if (!state.busy || session.speaking || session.transcribing || session.sending || session.paused) return;
+  if (!session.waiting.size || session.recorder?.heard || session.replies.length) return;
+  const now = Date.now();
+  const turn = state.historyTurns.at(-1);
+  const step = turn?.items?.findLast((item) => !['userMessage', 'agentMessage'].includes(item.type));
+  const key = step ? `${step.type}:${step.id}` : '';
+  const since = now - (session.progressAt || 0);
+  if (since < 18_000 || (key === session.progressKey && since < 60_000)) return;
+  const file = step?.changes?.[0]?.path?.split('/').pop()?.replace(/\.[^.]+$/, '');
+  const phrase = {
+    commandExecution: 'Estou rodando um comando.', fileChange: file ? `Estou editando ${file}.` : 'Estou editando arquivos.',
+    webSearch: 'Estou pesquisando.', mcpToolCall: 'Estou usando uma ferramenta.', plan: 'Estou planejando os passos.', reasoning: 'Ainda analisando.',
+  }[step?.type] || 'Ainda trabalhando.';
+  session.progressAt = now; session.progressKey = key;
+  speakInConversation(session, phrase);
+}
+
+function maintainVoiceConversation(session) {
+  if (!currentVoiceConversation(session)) {
+    if (liveConversation === session) stopConversationVoice();
+    return;
+  }
+  collectSpokenReplies(session);
+  if (session.upload) { showConversationVoice(); return; }
+  if (!session.speaking && session.replies.length && !session.recorder?.heard) speakInConversation(session, session.replies.shift());
+  maybeSpeakProgress(session);
+  if (!session.recorder && !session.paused) startConversationRecorder(session);
+  showConversationVoice();
+}
+
+function startConversationRecorder(session) {
+  session.starting = true;
+  const recorder = new StreamRecorder({
+    turnPause: 1300, maxSeconds: 40,
+    onLevel(level) { if (session.recorder === recorder) session.level = level; },
+    onSpeech() {
+      if (session.recorder !== recorder) return;
+      if (session.speaking) { // barge-in
+        session.replies = []; session.playback += 1; stopSpeaking(); session.speaking = false; recorder.strict = false;
+        navigator.vibrate?.(20);
+      }
+      session.caption = '';
+      showConversationVoice();
+    },
+    onChunk(_sequence, wavBlob) {
+      if (!currentVoiceConversation(session) || session.recorder !== recorder) return;
+      session.recorder = null;
+      if (recorder.heard || recorder.sendNow) { turnCue(); void transcribeSpokenTurn(session, wavBlob); }
+      else maintainVoiceConversation(session);
+    },
+  });
+  recorder.strict = session.speaking;
+  session.recorder = recorder;
+  recorder.start().then(() => {
+    if (session.recorder !== recorder || liveConversation !== session) { recorder.cancel(); return; }
+    session.starting = false;
+    showConversationVoice();
+  }).catch((error) => {
+    if (session.recorder !== recorder || liveConversation !== session) return;
+    stopConversationVoice();
+    toast(`Microfone indisponível. ${error.message}`, 'error');
+  });
+}
+
+function bindVoiceConversation() {
+  const start = $('#conversationVoiceStart');
+  if (!start) return;
+  start.addEventListener('click', () => {
+    if (liveConversation) return;
+    if (recording.phase !== 'idle' || dictation.active || state.sending) { toast('Aguarde a gravação ou o envio atual terminar.'); return; }
+    stopSpeaking();
+    document.activeElement?.blur?.();
+    const session = {
+      thread: state.selectedThreadId, draft: state.draftQueueGroupId, cwd: state.cwd, playback: 0,
+      waiting: new Set(), handled: new Set(), replies: [], caption: '', progressAt: Date.now(), progressKey: '',
+    };
+    liveConversation = session;
+    session.timer = setInterval(() => maintainVoiceConversation(session), 350);
+    maintainVoiceConversation(session);
+    drawWave(session);
+  });
+  $('#conversationVoiceEnd').addEventListener('click', stopConversationVoice);
+  $('#conversationVoiceType').addEventListener('click', () => { stopConversationVoice(); $('#messageInput').focus(); });
+  $('#conversationVoiceSend').addEventListener('click', () => {
+    const recorder = liveConversation?.recorder;
+    if (!recorder || recorder.elapsed < 300) return;
+    recorder.sendNow = true;
+    recorder.stop();
+  });
+  $('#conversationVoiceSpeak').addEventListener('click', () => { if (liveConversation) interruptVoiceReply(liveConversation); });
+  $('#conversationVoicePause').addEventListener('click', () => {
+    const session = liveConversation;
+    if (!session) return;
+    session.paused = !session.paused;
+    if (session.paused) { session.recorder?.cancel(); session.recorder = null; }
+    maintainVoiceConversation(session);
+  });
+  $('#voiceInput').addEventListener('click', (event) => {
+    if (!liveConversation) return;
+    event.stopImmediatePropagation();
+    toast('Encerre a conversa por voz antes de gravar um áudio.');
+  }, { capture: true });
+  window.addEventListener('pagehide', stopConversationVoice);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) stopConversationVoice(); });
+  document.addEventListener('harness-conversation-change', ({ detail }) => {
+    if (liveConversation && (!detail || detail !== liveConversation.thread)) stopConversationVoice();
+  });
 }
 
 // ───────────────────────── Live dictation (Whisper + instant browser preview) ─────────────────────────
@@ -325,6 +726,7 @@ const dictation = { active: false };
 function setShimmer(on) { $('#composerForm')?.classList.toggle('lt-shimmer', on); }
 
 async function startDictation(btn) {
+  if (liveConversation) { toast('Encerre a conversa por voz para usar o ditado.'); return; }
   if (dictation.active) { finishDictation(); return; }
   const input = $('#messageInput'); if (!input) return;
   const base = input.value.trim();
@@ -339,7 +741,7 @@ async function startDictation(btn) {
   const recorder = new StreamRecorder({ onChunk: (seq, blob, final) => session.send(seq, blob, final), onLevel: (l) => btn.style.setProperty('--lt-level', String(l)) });
   try { await recorder.start(); } catch (error) { toast(`Microfone indisponível: ${error.message}`, 'error'); return; }
   Object.assign(dictation, { active: true, recorder, session, btn });
-  btn.classList.add('recording'); btn.textContent = '■ Concluir';
+  btn.classList.add('recording'); dictLabel(btn, 'stop', 'Concluir');
   // Instant preview from the browser's own recognizer (Chrome/Edge), replaced by Whisper at the end.
   const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
   let preview = ''; let committed = '';
@@ -366,7 +768,7 @@ async function startDictation(btn) {
     dictation.finishing = true; clearInterval(dictation.timer);
     try { dictation.preview?.stop(); } catch { /* */ }
     recorder.stop();
-    btn.disabled = true; btn.textContent = '⏳ Transcrevendo…';
+    btn.disabled = true; dictLabel(btn, 'wave', 'Transcrevendo…');
     let data = null; let shimmer = false;
     const deadline = Date.now() + 150_000; // refine + cleanup can take ~1 min on a cold start
     while (Date.now() < deadline) {
@@ -376,22 +778,112 @@ async function startDictation(btn) {
       if (edited) break; // the user typed or sent: stop refining, keep their text
       if (data?.finished && !data.pending) {
         // Keep the instant browser preview on screen while the accurate pass runs (the quick pass is worse).
-        if (!shimmer) { if (!(preview && data.refining)) put(data.text); btn.disabled = false; btn.textContent = '🎙 Ditar'; btn.classList.remove('recording'); dictation.active = false; }
+        if (!shimmer) { if (!(preview && data.refining)) put(data.text); btn.disabled = false; dictLabel(btn, 'wave', 'Ditar'); btn.classList.remove('recording'); dictation.active = false; }
         if (!data.refining) break;
         if (!shimmer) { shimmer = true; setShimmer(true); }
       }
     }
     if (data?.text && !edited && !data.refining) put(data.text);
     setShimmer(false); session.close();
-    btn.disabled = false; btn.textContent = '🎙 Ditar'; btn.classList.remove('recording');
+    btn.disabled = false; dictLabel(btn, 'wave', 'Ditar'); btn.classList.remove('recording');
     Object.assign(dictation, { active: false, finishing: false, preview: null });
     if (session.error) toast(`Transcrição: ${session.error}`, 'error');
   };
 }
 function finishDictation() { dictation.finish?.(); }
+function dictLabel(btn, icon, label) { btn.innerHTML = `<span class="icon" data-icon="${icon}"></span><span>${label}</span>`; installIcons(btn); }
+
+// ───────────────────────── Engine status strip (load progress of the voice models) ─────────────────────────
+const engines = { timer: null, data: null };
+const ENGINE_LABELS = { fast: 'Ao vivo', best: 'Refino forte' };
+
+function renderEngines() {
+  const strip = $('#ltEngines'); const data = engines.data;
+  if (!strip || !data) return;
+  strip.innerHTML = '';
+  for (const key of ['fast', 'best']) {
+    const e = data[key] || { state: 'off' };
+    const chip = document.createElement('button'); chip.type = 'button'; chip.className = `lt-engine lt-engine-${e.state}`;
+    let st = ''; let pct = '';
+    if (e.state === 'loading') {
+      const p = Math.min(95, Math.round((e.elapsedMs / Math.max(1, e.expectedMs)) * 100));
+      chip.style.setProperty('--p', `${p}%`);
+      st = ` · carregando ${p}%`; pct = ` ${p}%`;
+      chip.title = 'Carregando o modelo na VPS (estimativa pelo último carregamento).';
+    } else if (e.state === 'ready') {
+      st = e.busy ? ' · trabalhando' : ' · pronto';
+      chip.title = 'Modelo carregado. Fica pronto por 1 h sem uso.';
+    } else {
+      st = ' · em espera';
+      chip.title = 'Toque para carregar agora (o ditado também carrega sozinho).';
+    }
+    chip.setAttribute('aria-label', ENGINE_LABELS[key] + st);
+    chip.innerHTML = `<span class="lt-engine-dot"></span><span class="lt-engine-text">${ENGINE_LABELS[key]}<span class="lt-engine-st">${st}</span><span class="lt-engine-pct">${pct}</span></span><span class="lt-engine-bar"></span>`;
+    chip.addEventListener('click', warmEngines);
+    strip.append(chip);
+  }
+  $('#composerForm')?.classList.toggle('lt-engines-loading', ['fast', 'best'].some((k) => data[k]?.state === 'loading'));
+}
+
+async function pollEngines() {
+  clearTimeout(engines.timer);
+  if (document.hidden) { engines.timer = setTimeout(pollEngines, 30_000); return; }
+  try { engines.data = await api('/api/voice/engines'); renderEngines(); } catch { /* offline */ }
+  const loading = engines.data && ['fast', 'best'].some((k) => engines.data[k]?.state === 'loading');
+  engines.timer = setTimeout(pollEngines, loading ? 1000 : 15_000);
+}
+
+export async function warmEngines() {
+  try { engines.data = await api('/api/voice/warm', { method: 'POST' }); renderEngines(); } catch { /* */ }
+  setTimeout(pollEngines, 600);
+}
+
+// ───────────────────────── Typed text review (spelling/grammar by the local assistant) ─────────────────────────
+const textReview = { busy: false, undo: null, undoTimer: null };
+
+function updateReviewButton() {
+  const btn = $('#ltReview'); const input = $('#messageInput');
+  if (!btn || !input || textReview.busy) return;
+  if (textReview.undo != null) return;
+  btn.disabled = input.value.trim().length < 3;
+}
+
+function setReviewLabel(btn, icon, label) { btn.innerHTML = `<span class="icon" data-icon="${icon}"></span><span>${label}</span>`; installIcons(btn); }
+
+function clearUndo(btn) {
+  clearTimeout(textReview.undoTimer); textReview.undo = null;
+  btn.classList.remove('lt-review-undo'); setReviewLabel(btn, 'spellcheck', 'Revisar'); updateReviewButton();
+}
+
+async function reviewText(btn) {
+  const input = $('#messageInput'); if (!input) return;
+  if (textReview.undo != null) { // second tap = undo
+    input.value = textReview.undo; input.dispatchEvent(new Event('input', { bubbles: true })); clearUndo(btn); toast('Texto original restaurado.'); return;
+  }
+  const source = input.value;
+  if (source.trim().length < 3 || textReview.busy) return;
+  textReview.busy = true; btn.disabled = true; btn.classList.add('lt-busy'); setReviewLabel(btn, 'spellcheck', 'Revisando…'); setShimmer(true);
+  try {
+    const data = await api('/api/local-tools/refine-text', { method: 'POST', body: JSON.stringify({ text: source }) });
+    if (input.value !== source) { toast('Você editou o texto durante a revisão; mantive a sua versão.'); return; }
+    if (!data.changed) { toast('Nenhuma correção necessária.'); return; }
+    input.value = data.text; input.dispatchEvent(new Event('input', { bubbles: true }));
+    textReview.undo = source;
+    btn.classList.add('lt-review-undo'); setReviewLabel(btn, 'refresh', 'Desfazer');
+    textReview.undoTimer = setTimeout(() => clearUndo(btn), 15_000);
+    toast('Texto revisado. Toque em Desfazer para voltar ao original.');
+  } catch (error) {
+    toast(`Revisão: ${error.message}`, 'error');
+  } finally {
+    textReview.busy = false; btn.classList.remove('lt-busy'); setShimmer(false);
+    if (textReview.undo == null) setReviewLabel(btn, 'spellcheck', 'Revisar');
+    btn.disabled = false; updateReviewButton();
+  }
+}
 
 // ───────────────────────── Meeting minutes ─────────────────────────
 async function minutesRecorder() {
+  if (liveConversation) { toast('Encerre a conversa por voz antes de gravar uma ata.'); return; }
   const { el, body } = dialog('Ata de reunião');
   el.addEventListener('cancel', (event) => event.preventDefault());
   body.innerHTML = `<p class="lt-muted">Deixe esta aba aberta perto de quem fala. A transcrição acontece enquanto grava (até 2 h).</p>
@@ -544,6 +1036,7 @@ async function center() {
 
 // ───────────────────────── Boot ─────────────────────────
 export function initLocalTools() {
+  bindVoiceConversation();
   // Tools center entry: a card at the top of the inspector.
   const inspector = $('#inspectorSummary');
   if (inspector && !$('#ltCenterCard')) {
@@ -551,13 +1044,34 @@ export function initLocalTools() {
     card.append(button('✦ Ferramentas locais', center, { primary: true }), button('📄 Resumo', () => summaryDialog(), { small: true }), button('🧩 Skills', () => skillsManager(), { small: true }), button('🎙 Ata', minutesRecorder, { small: true }), button('✦ Imagem', generateDialog, { small: true }));
     inspector.after(card);
   }
-  // Live dictation button next to the existing recorder.
+  // Voice controls grouped in one segmented pill: Conversar | Ditar | Gravar.
   const voiceInput = $('#voiceInput');
   if (voiceInput && !$('#ltDictate')) {
-    const dict = document.createElement('button'); dict.type = 'button'; dict.id = 'ltDictate'; dict.className = 'composer-tool lt-dictate'; dict.textContent = '🎙 Ditar';
-    dict.title = 'Ditado ao vivo: as palavras aparecem enquanto você fala; o Whisper corrige ao terminar';
+    const dict = document.createElement('button'); dict.type = 'button'; dict.id = 'ltDictate'; dict.className = 'composer-tool lt-dictate'; dictLabel(dict, 'wave', 'Ditar');
+    dict.title = 'Ditado ao vivo: as palavras aparecem enquanto você fala; o refino forte corrige ao terminar';
     dict.addEventListener('click', () => startDictation(dict));
-    voiceInput.after(dict);
+    const group = document.createElement('div'); group.className = 'lt-voice-group'; group.setAttribute('role', 'group'); group.setAttribute('aria-label', 'Voz');
+    const talk = $('#conversationVoiceStart');
+    voiceInput.before(group);
+    if (talk) group.append(talk);
+    group.append(dict, voiceInput);
+    const reviewBtn = document.createElement('button'); reviewBtn.type = 'button'; reviewBtn.id = 'ltReview'; reviewBtn.className = 'composer-tool lt-review';
+    reviewBtn.title = 'Revisar ortografia e pontuação do texto digitado (assistente local, sem custo)';
+    setReviewLabel(reviewBtn, 'spellcheck', 'Revisar'); reviewBtn.disabled = true;
+    reviewBtn.addEventListener('click', () => reviewText(reviewBtn));
+    group.after(reviewBtn);
+    $('#messageInput')?.addEventListener('input', () => { if (textReview.undo != null && !textReview.busy && $('#messageInput').value !== textReview.undo) { /* keep undo available */ } updateReviewButton(); });
+    $('#composerForm')?.addEventListener('submit', () => { if (textReview.undo != null) clearUndo(reviewBtn); });
+  }
+  // Load status of the voice models, shown in the composer's top line.
+  const topline = $('#composerForm .composer-topline');
+  if (topline && !$('#ltEngines')) {
+    const strip = document.createElement('div'); strip.id = 'ltEngines'; strip.className = 'lt-engines'; strip.setAttribute('aria-live', 'polite');
+    $('#composerHint')?.after(strip);
+    pollEngines();
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) pollEngines(); });
+    $('#ltDictate')?.addEventListener('click', () => setTimeout(pollEngines, 800));
+    $('#conversationVoiceStart')?.addEventListener('click', () => setTimeout(pollEngines, 800));
   }
   decorateImagePreview();
   const messages = $('#messages');

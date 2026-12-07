@@ -11,7 +11,7 @@ const python = process.env.CODEX_VOICE_PYTHON || join(homedir(), '.local/venvs/h
 const preferred = process.env.CODEX_VOICE_MODEL || join(homedir(), '.cache/harness-voice/turbo');
 const fallback = join(homedir(), '.cache/harness-voice/small');
 const workerScript = join(import.meta.dirname, 'transcribe_server.py');
-const IDLE_MS = 15 * 60_000;
+const IDLE_MS = 60 * 60_000;
 const JOB_TIMEOUT_MS = 180_000;
 const EXTENSIONS = { 'audio/webm': 'webm', 'audio/mp4': 'm4a', 'audio/mpeg': 'mp3', 'audio/wav': 'wav', 'audio/x-wav': 'wav', 'audio/ogg': 'ogg', 'audio/aac': 'aac', 'audio/x-m4a': 'm4a' };
 const error = (message, statusCode = 400) => Object.assign(new Error(message), { statusCode });
@@ -37,7 +37,20 @@ export async function voiceStatus() {
 }
 
 // ── Worker processes (one per model; each loads its model once and is unloaded when idle) ──
-const workers = new Map(); // modelPath -> { child, ready, pending, idleTimer }
+const workers = new Map(); // modelPath -> { child, ready, pending, idleTimer, startedAt, readyAt }
+// Last measured load time per model (ms), so the UI can show an estimated progress bar.
+const loadMs = new Map();
+
+/** Load state of each engine for the composer status strip. */
+export function voiceEngines() {
+  const view = (path, fallbackMs) => {
+    const w = workers.get(path);
+    if (!w) return { state: 'off' };
+    if (!w.readyAt) return { state: 'loading', elapsedMs: Date.now() - w.startedAt, expectedMs: loadMs.get(path) || fallbackMs };
+    return { state: 'ready', busy: w.pending.size > 0 };
+  };
+  return { fast: view(MODELS.fast, 8000), best: view(MODELS.best, 30000) };
+}
 
 function stopWorker(path) {
   const current = workers.get(path);
@@ -65,18 +78,18 @@ async function ensureWorker(quality) {
   // The live pass must stay snappy: the refining model runs at a lower CPU priority.
   const fast = model === MODELS.fast;
   const threads = fast ? '2' : '4';
-  const child = spawn('nice', ['-n', fast ? '2' : '10', python, workerScript, model], {
+  const child = spawn('nice', ['-n', fast ? '0' : '4', python, workerScript, model], {
     env: { ...process.env, VOICE_THREADS: threads, OMP_NUM_THREADS: threads, OPENBLAS_NUM_THREADS: '1' },
     stdio: ['pipe', 'pipe', 'pipe'],
   });
-  const current = { child, pending: new Map(), ready: null, idleTimer: null };
+  const current = { child, pending: new Map(), ready: null, idleTimer: null, startedAt: Date.now(), readyAt: 0 };
   current.ready = new Promise((resolve, reject) => {
     const failed = () => reject(error('Não foi possível iniciar a transcrição.', 503));
     child.once('error', failed);
     child.once('exit', failed);
     createInterface({ input: child.stdout }).on('line', (line) => {
       let data; try { data = JSON.parse(line); } catch { return; }
-      if (data.ready) { resolve(); return; }
+      if (data.ready) { current.readyAt = Date.now(); loadMs.set(model, current.readyAt - current.startedAt); resolve(); return; }
       const job = current.pending.get(data.id);
       if (!job) return;
       current.pending.delete(data.id); clearTimeout(job.timer);

@@ -102,11 +102,7 @@ function handleCodexNotification(message) {
     setBusy(true);
     return;
   }
-  if (message.method === 'item/reasoning/summaryPartAdded') {
-    const itemId = params.itemId || params.item?.id;
-    if (itemId) setReasoningPart({ itemId, summaryIndex: params.summaryIndex, turnId: params.turnId, text: '', append: true });
-    return;
-  }
+  if (message.method === 'item/reasoning/summaryPartAdded') return;
   if (message.method === 'item/reasoning/summaryTextDelta') {
     const itemId = params.itemId || params.item?.id;
     if (itemId) setReasoningPart({ itemId, summaryIndex: params.summaryIndex, turnId: params.turnId, text: params.delta || '', delta: true, append: true });

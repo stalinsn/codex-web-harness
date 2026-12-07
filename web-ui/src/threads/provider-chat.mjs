@@ -6,8 +6,9 @@ import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { HANDOFF_FILE } from '../accounts/codex-usage.mjs';
+import { PROACTIVE_HANDOFF_MARKER } from '../accounts/service.mjs';
 import { ANTIGRAVITY_ENCODED_EFFORT } from '../accounts/providers.mjs';
-import { PRIMARY_ID } from '../accounts/registry.mjs';
+import { PRIMARY_ID, rotationAfter } from '../accounts/registry.mjs';
 import { ACCESS_MODES } from '../codex/access-mode.mjs';
 import { config } from '../config.mjs';
 import { httpError } from '../http/respond.mjs';
@@ -17,6 +18,8 @@ import { TurnRecorder } from './recorder.mjs';
 const TRANSCRIPT_TURNS = 8;
 const TRANSCRIPT_BYTES = 24_000;
 const MAX_POLICY = 12_000;
+// Earlier Codex excerpt sent when a Claude/connector session starts (most recent part kept).
+const SEED_PROMPT_LIMIT = 10_000;
 const MAX_QUEUE = 20;
 
 const readText = (path, max) => readFile(path, 'utf8').then((text) => text.slice(0, max), () => '');
@@ -37,6 +40,68 @@ export function transcriptOf(turns, maxBytes = TRANSCRIPT_BYTES) {
   return text;
 }
 
+// Explicitly bounded excerpts across the older conversation plus fuller recent turns.
+// These are source excerpts, not a model-generated or verified summary.
+/** Keeps the end of the text: the latest part of an earlier conversation matters most. */
+function clipTailUtf8(value, limit) {
+  const text = String(value || '');
+  const bytes = Buffer.from(text);
+  if (bytes.length <= limit) return text;
+  return `…${bytes.subarray(bytes.length - Math.max(0, limit - 3)).toString('utf8').replace(/^\uFFFD/u, '')}`;
+}
+
+function clipUtf8(value, limit) {
+  const text = String(value || '');
+  const bytes = Buffer.from(text);
+  if (bytes.length <= limit) return text;
+  return `${bytes.subarray(0, Math.max(0, limit - 3)).toString('utf8').replace(/\uFFFD$/u, '')}…`;
+}
+
+// Keep both the beginning and the end: decisions and next steps often come last.
+function clipForHandoff(value, limit) {
+  const text = String(value || '');
+  const bytes = Buffer.from(text);
+  if (bytes.length <= limit) return text;
+  const marker = '\n[…]\n';
+  const remaining = Math.max(0, limit - Buffer.byteLength(marker));
+  const headSize = Math.floor(remaining * 0.6);
+  const tailSize = remaining - headSize;
+  const head = bytes.subarray(0, headSize).toString('utf8').replace(/\uFFFD$/u, '');
+  const tail = bytes.subarray(bytes.length - tailSize).toString('utf8').replace(/^\uFFFD+/u, '');
+  return `${head}${marker}${tail}`;
+}
+
+function transferTurn(turn, userLimit, answerLimit) {
+  const users = (turn.items || []).filter((item) => item.type === 'userMessage').map((item) => (item.content || []).map((part) => {
+    if (part.type === 'text') return String(part.text || '');
+    if (part.type === 'localImage' && part.path) return `[Imagem anexada: ${part.path}]`;
+    return '';
+  }).filter(Boolean).join('\n')).filter(Boolean);
+  const answers = (turn.items || []).filter((item) => item.type === 'agentMessage' && item.text);
+  const answer = answers.find((item) => item.phase === 'final_answer') || answers.at(-1);
+  const selectedUsers = users.length <= 6 ? users : [users[0], ...users.slice(-5)];
+  const eachLimit = Math.max(12, Math.floor((userLimit - selectedUsers.length * 16) / Math.max(1, selectedUsers.length)));
+  const userText = selectedUsers.map((value, index) => `${index ? 'Orientação' : 'Usuário'}: ${clipForHandoff(value, eachLimit)}`).join('\n');
+  const omitted = users.length > selectedUsers.length ? `\n[${users.length - selectedUsers.length} orientações intermediárias omitidas]` : '';
+  const status = turn.status && turn.status !== 'completed' ? ` [${turn.status}]` : '';
+  return [userText ? `${userText}${omitted}` : '', answer ? `Assistente${status}: ${clipForHandoff(answer.text, answerLimit)}` : ''].filter(Boolean).join('\n');
+}
+
+export function buildHandoffHistory(turns) {
+  const earlier = Array.isArray(turns) ? turns : [];
+  const recent = earlier.slice(-8);
+  const older = earlier.slice(0, -8);
+  const maxOlder = 96;
+  // When a chat is extremely long, sample across its whole history and say so.
+  const chosen = older.length <= maxOlder ? older : Array.from({ length: maxOlder }, (_, i) => older[Math.floor(i * (older.length - 1) / (maxOlder - 1))]);
+  const olderText = chosen.map((turn) => transferTurn(turn, 160, 120)).filter(Boolean).join('\n\n');
+  const recentText = recent.map((turn) => transferTurn(turn, 2000, 2200)).filter(Boolean).join('\n\n');
+  const pieces = [];
+  if (olderText) pieces.push(`Trechos compactos de ${chosen.length} de ${older.length} turnos anteriores (podem estar truncados; não são resumo verificado):\n${olderText}`);
+  if (recentText) pieces.push(`Últimos ${recent.length} turnos (trechos podem estar truncados):\n${recentText}`);
+  return pieces.join('\n\n');
+}
+
 /** Plain-text form of a steer input for CLIs (images become file references they can read). */
 function steerText(input) {
   return (Array.isArray(input) ? input : []).map((part) => {
@@ -52,6 +117,7 @@ export class ProviderChat {
     this.accounts = accounts;
     this.emit = emit;
     this.running = new Map(); // threadId -> { controller, accountId }
+    this.codexContextUsage = new Map(); // visible thread + account + native session -> snapshot
     this.contextUsage = new Map(); // threadId -> snapshot in the Codex shape ({ tokenUsage: { last, modelContextWindow } })
     this.contextWindows = new Map(); // account/model -> last context window reported by the CLI
   }
@@ -149,6 +215,17 @@ export class ProviderChat {
     return { ...account, model, effort, modelToolSupport: selectedModel?.toolSupport || 'unknown' };
   }
 
+  // Automatic rotation applies only to quota/cooldown, not disabled, busy or logged-out accounts.
+  async #selectAvailable(account, selection = {}) {
+    const availability = this.accounts.availability(account);
+    if (availability.ok) return { account: await this.#withChatSelection(account, selection), switchedFrom: '' };
+    if (availability.usageLimited && this.accounts.registry.rotation.autoContinue) {
+      const next = this.accounts.pick(rotationAfter(this.accounts.registry.rotation.order, account.id), { exclude: [account.id] });
+      if (next) return { account: await this.#withChatSelection(next), switchedFrom: account.label };
+    }
+    throw httpError(`${account.label}: ${availability.reason.toLowerCase()}. Escolha outra conta para continuar.`, 409);
+  }
+
   /**
    * Send a user message. Starts a turn, or queues it while one is running.
    * @returns {Promise<{threadId: string, turnId?: string, queued?: boolean, queuedSubmission?: object}>}
@@ -158,7 +235,9 @@ export class ProviderChat {
     if (!record) throw httpError('Conversa não encontrada.', 404);
     if (record.thread.taskId) throw httpError('Esta conversa pertence a uma execução contínua. Para orientar, use Retomar no painel Execuções contínuas.', 409);
     if (accountId === PRIMARY_ID && record.seed && !record.sessions?.[PRIMARY_ID]) record = await this.#recoverSourceCodexSession(record);
-    const account = await this.#withChatSelection(this.accountFor(record, accountId), { model, effort });
+    const requested = this.accountFor(record, accountId);
+    const selection = this.running.has(threadId) ? { account: await this.#withChatSelection(requested, { model, effort }), switchedFrom: '' } : await this.#selectAvailable(requested, { model, effort });
+    const { account, switchedFrom } = selection;
     const codexAccessMode = account.primary
       ? (ACCESS_MODES.has(accessMode) ? accessMode : ACCESS_MODES.has(record.thread.accessMode) ? record.thread.accessMode : 'manual')
       : '';
@@ -177,7 +256,7 @@ export class ProviderChat {
     const availability = this.accounts.availability(account);
     if (!availability.ok) throw httpError(`${account.label}: ${availability.reason.toLowerCase()}. Escolha outra conta para continuar.`, 409);
     const turnId = await this.#startTurn(record, account, { text: message, content, accessMode: codexAccessMode });
-    return { threadId, turnId };
+    return { threadId, turnId, ...(switchedFrom ? { switchedFrom, accountId: account.id } : {}) };
   }
 
   async steer(threadId, input) {
@@ -256,18 +335,38 @@ export class ProviderChat {
     const threadId = record.thread.id;
     const key = `${account.id}:${account.model || ''}`;
     if (event.window) this.contextWindows.set(key, event.window);
-    const previous = this.contextUsage.get(threadId) || record.contextUsage || null;
+    const candidate = this.contextUsage.get(threadId) || record.contextUsage || null;
+    const previous = candidate && (candidate.accountId === account.id || (!candidate.accountId && record.lastAccountId === account.id)) && (!candidate.model || candidate.model === (account.model || '')) ? candidate : null;
     const used = event.used ?? previous?.tokenUsage?.last?.totalTokens;
     const window = event.window || this.contextWindows.get(key) || previous?.tokenUsage?.modelContextWindow;
     if (!used) return;
-    const snapshot = { tokenUsage: { last: { totalTokens: used }, ...(window ? { modelContextWindow: window } : {}) }, updatedAt: new Date().toISOString() };
+    const snapshot = { tokenUsage: { last: { totalTokens: used }, ...(window ? { modelContextWindow: window } : {}) }, updatedAt: new Date().toISOString(), accountId: account.id, model: account.model || '' };
     this.contextUsage.set(threadId, snapshot);
     this.emit('thread-usage', { threadId, tokenUsage: snapshot.tokenUsage });
     if (event.window) this.store.update(threadId, (stored) => { stored.contextUsage = snapshot; }).then(() => this.store.flush(threadId)).catch(() => {});
   }
 
   /** Last known context snapshot of a CLI conversation (memory first, then the saved one). */
-  contextSnapshot(threadId, record) { return this.contextUsage.get(threadId) || record?.contextUsage || null; }
+  contextSnapshot(threadId, record, accountId) {
+    const snapshot = this.contextUsage.get(threadId) || record?.contextUsage || null;
+    return snapshot && (snapshot.accountId === accountId || (!snapshot.accountId && record?.lastAccountId === accountId)) ? snapshot : null;
+  }
+
+  codexContextSnapshot(threadId, accountId, sessionId, record) {
+    const snapshot = this.codexContextUsage.get(`${threadId}:${accountId}:${sessionId}`) || record?.contextUsageByAccount?.[accountId];
+    return snapshot?.sessionId === sessionId ? snapshot : null;
+  }
+
+  #trackCodexContext(record, account, message, currentSessionId) {
+    if (message.method !== 'thread/tokenUsage/updated') return;
+    const params = message.params || {};
+    if (!params.threadId || params.threadId !== currentSessionId || !params.tokenUsage) return;
+    const threadId = record.thread.id;
+    const snapshot = { tokenUsage: params.tokenUsage, updatedAt: new Date().toISOString(), accountId: account.id, sessionId: params.threadId };
+    this.codexContextUsage.set(`${threadId}:${account.id}:${params.threadId}`, snapshot);
+    this.emit('thread-usage', { threadId, tokenUsage: snapshot.tokenUsage });
+    this.store.update(threadId, (stored) => { stored.contextUsageByAccount ||= {}; stored.contextUsageByAccount[account.id] = snapshot; }).catch((error) => console.error('Falha ao registrar contexto Codex:', error.message));
+  }
 
   async #prompt(record, account, text, { handoff = false } = {}) {
     const sessionId = record.sessions[account.id] || '';
@@ -278,7 +377,9 @@ export class ProviderChat {
     if (sessionCaughtUp && record.lastAccountId === account.id && !handoff) return { prompt: text, sessionId };
     const parts = [];
     if (account.provider !== 'codex') {
-      const policies = (await Promise.all([join(config.codexHome, 'AGENTS.md'), join(record.thread.cwd, 'AGENTS.md')].map((file) => readText(file, MAX_POLICY)))).filter((policy) => policy.trim());
+      // Claude Code already loads AGENTS.md from the working folder and its parents; send only the global file.
+      const policyFiles = [join(config.codexHome, 'AGENTS.md'), ...(account.provider === 'claude-code' ? [] : [join(record.thread.cwd, 'AGENTS.md')])];
+      const policies = (await Promise.all(policyFiles.map((file) => readText(file, MAX_POLICY)))).filter((policy) => policy.trim());
       // Agents without native skills (not Claude Code / Codex) get the approved skills index.
       if (account.provider !== 'claude-code' && typeof this.skillsIndex === 'function') {
         const index = await this.skillsIndex().catch(() => '');
@@ -287,10 +388,31 @@ export class ProviderChat {
       if (policies.length) parts.push(`## Diretrizes da instalação (obrigatórias)\n\n${policies.join('\n\n---\n\n')}\n\nQuando estas diretrizes exigirem pedido explícito ou confirmação, explique o plano e peça a confirmação em vez de executar.`);
     }
     parts.push(`Você está conversando pelo Codex Web Harness. Pasta de trabalho: \`${record.thread.cwd}\`.`);
-    const history = sessionMatchesModel
-      ? transcriptOf(earlierTurns.slice(includedTurns))
-      : [record.seed ? `(Conversa anterior no Codex)\n${record.seed}` : '', transcriptOf(earlierTurns)].filter(Boolean).join('\n\n');
-    if (history) parts.push(`## Conversa até aqui (outra conta ou modelo pode ter respondido antes)\n\n${history}`);
+    const pendingTurns = sessionMatchesModel ? earlierTurns.slice(includedTurns) : earlierTurns;
+    const history = [!sessionMatchesModel && record.seed ? `(Conversa anterior no Codex, trecho salvo)\n${clipTailUtf8(record.seed, SEED_PROMPT_LIMIT)}` : '', buildHandoffHistory(pendingTurns)].filter(Boolean).join('\n\n');
+    // The original user request and recent excerpts remain authoritative; local summaries
+    // are an optional compact aid and are never the only copy of the transfer context.
+    const accountChanged = Boolean(record.lastAccountId && record.lastAccountId !== account.id);
+    let digestText = '';
+    if (accountChanged && typeof this.threadDigest === 'function') {
+      try {
+        const digest = await this.threadDigest(record.thread.id);
+        if (digest?.markdown && Number(digest.turnCount) > 0 && Number(digest.turnCount) <= earlierTurns.length) {
+          digestText = clipUtf8(digest.markdown, 6500);
+          parts.push(`## Resumo detalhado salvo até o turno ${Number(digest.turnCount)} de ${earlierTurns.length} (gerado por IA, não verificado; mensagens recentes prevalecem)\n\n${digestText}`);
+        }
+      } catch { /* no saved summary: continue with excerpts */ }
+    }
+    let compact = '';
+    if (history && accountChanged && typeof this.synthesizeHistory === 'function') {
+      try { compact = String(await this.synthesizeHistory(record.thread.id, [digestText, history].filter(Boolean).join('\n\n')) || '').trim(); } catch { /* bounded excerpts remain available */ }
+    }
+    if (compact) parts.push(`## Síntese local para continuidade (não verificada; trechos recentes prevalecem)\n\n${clipUtf8(compact, 4000)}`);
+    const summary = typeof this.threadSummary === 'function' ? this.threadSummary(record.thread.id) : null;
+    if (summary?.summary && Number(summary.turnCount) >= Math.max(0, earlierTurns.length - 2)) {
+      parts.push(`## Resumo automático recente (não verificado; confira com o histórico)\n\n${clipUtf8(summary.summary, 1000)}`);
+    }
+    if (history) parts.push(`## Conversa até aqui (outra conta ou modelo pode ter respondido antes)\n\n${history}\n\nPara detalhes omitidos, consulte o histórico desta conversa no Harness antes de presumir fatos.`);
     if (handoff) {
       const file = await readText(join(record.thread.cwd, HANDOFF_FILE), 30_000);
       if (file) parts.push(`## Registro de retomada (${HANDOFF_FILE})\n\n${file}`);
@@ -336,6 +458,7 @@ export class ProviderChat {
             execution.turnId = event.turnId || execution.turnId;
             return;
           }
+          if (event.type === 'session' && event.sessionId) execution.sessionId = event.sessionId;
           if (event.type === 'session' && event.model) {
             eventRecording = eventRecording.then(() => recorder.setModel(event.model)).catch((error) => console.error('Falha ao registrar o modelo do turno:', error.message));
           }
@@ -358,7 +481,7 @@ export class ProviderChat {
             eventRecording = eventRecording.then(() => recorder.handle(event)).catch((error) => console.error('Falha ao registrar evento da CLI:', error.message));
           }
         },
-        onCodexMessage: (message) => recorder.mirrorCodex(message).catch(() => {}),
+        onCodexMessage: (message) => { this.#trackCodexContext(record, account, message, execution.sessionId); recorder.mirrorCodex(message).catch(() => {}); },
       });
     } catch (error) {
       outcome = { status: 'failed', error: error.message, text: '', sessionId: '' };
@@ -366,6 +489,11 @@ export class ProviderChat {
     await eventRecording;
     if (outcome.status === 'completed' && !String(outcome.text || '').trim() && !recorder.lastAgentItem) {
       outcome = { ...outcome, status: 'failed', error: 'A CLI encerrou sem devolver uma resposta de texto. Verifique o formato de saída do provedor.' };
+    }
+    const proactive = outcome.status === 'completed' && execution.proactiveRequested && String(outcome.text || '').trim().endsWith(PROACTIVE_HANDOFF_MARKER);
+    if (proactive) {
+      outcome.text = String(outcome.text).trimEnd().slice(0, -PROACTIVE_HANDOFF_MARKER.length).trimEnd();
+      await recorder.stripFinalSuffix(PROACTIVE_HANDOFF_MARKER);
     }
     let next = null;
     let fresh = null;
@@ -386,11 +514,13 @@ export class ProviderChat {
         stored.thread.model = this.#modelLabel(account);
       });
       // On a usage limit, keep going on the next account of the rotation.
-      if (outcome.status === 'rate-limited' && this.accounts.registry.rotation.autoContinue) {
-        next = this.accounts.pick(this.accounts.registry.rotation.order.filter((id) => id !== PRIMARY_ID), { exclude: [account.id] });
+      if ((outcome.status === 'rate-limited' || proactive) && this.accounts.registry.rotation.autoContinue) {
+        next = this.accounts.pick(rotationAfter(this.accounts.registry.rotation.order, account.id), { exclude: [account.id] });
         if (next) {
           next = await this.#withChatSelection(next);
           fresh = await this.store.get(threadId);
+        } else if (proactive) {
+          this.emit('codex-event', { method: 'error', params: { threadId, error: { message: 'A conta parou para transferência, mas nenhuma outra conta está disponível. Continue manualmente quando houver uma conta livre.' }, willRetry: false } });
         }
       }
     } catch (error) {
@@ -401,7 +531,11 @@ export class ProviderChat {
     }
     if (next && fresh) {
       // No await between releasing the thread and claiming it again.
-      await this.#startTurn(fresh, next, { text: 'Continue de onde a resposta anterior parou, sem refazer o que já foi feito.', handoff: true, label: `↪ Limite atingido em ${account.label}. Continuando em ${next.label}.` }).catch(() => this.#drainQueue(threadId));
+      const label = proactive ? `↪ Uso em ${Math.round(execution.proactivePercent)}% em ${account.label}. Continuando em ${next.label}.` : `↪ Limite atingido em ${account.label}. Continuando em ${next.label}.`;
+      await this.#startTurn(fresh, next, { text: 'Continue de onde a resposta anterior parou, sem refazer o que já foi feito.', handoff: !proactive, label, accessMode: next.primary ? (ACCESS_MODES.has(fresh.thread.accessMode) ? fresh.thread.accessMode : 'manual') : '' }).catch((error) => {
+        this.emit('codex-event', { method: 'error', params: { threadId, error: { message: `Não consegui iniciar a continuação em ${next.label}: ${error.message}` }, willRetry: false } });
+        return this.#drainQueue(threadId);
+      });
       return;
     }
     await this.#drainQueue(threadId);
@@ -413,8 +547,7 @@ export class ProviderChat {
     if (!next || this.running.has(threadId)) return;
     const text = next.prompt || next.input.filter((part) => part.type === 'text').map((part) => part.text).join('\n');
     try {
-      const account = await this.#withChatSelection(this.accountFor(record, next.accountId), next);
-      if (!this.accounts.availability(account).ok) throw new Error(`${account.label} indisponível`);
+      const { account } = await this.#selectAvailable(this.accountFor(record, next.accountId), next);
       const queuedAccessMode = ACCESS_MODES.has(next.accessMode) ? next.accessMode : ACCESS_MODES.has(record.thread.accessMode) ? record.thread.accessMode : 'manual';
       const queuedAt = Number(next.createdAt) > 0 ? Math.round(Number(next.createdAt)) / 1000 : 0;
       const started = this.#startTurn(record, account, { text, content: next.input, accessMode: account.primary ? queuedAccessMode : '', queuedAt });

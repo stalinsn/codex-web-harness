@@ -162,7 +162,7 @@ export function attachmentPayload(files) {
   };
 }
 
-export async function submitMessage(event, { allowVoice = false, textOverride = null, filesOverride = null, preserveComposer = false, focusComposer = true } = {}) {
+export async function submitMessage(event, { allowVoice = false, textOverride = null, filesOverride = null, preserveComposer = false, focusComposer = true, onAccepted, canApplyResult } = {}) {
   event?.preventDefault();
   if (state.sending) return;
   if (state.accessModeUpdating) { toast('Aguarde a atualização das permissões antes de enviar.', 'error'); return false; }
@@ -192,6 +192,8 @@ export async function submitMessage(event, { allowVoice = false, textOverride = 
       method: 'POST',
       body: JSON.stringify({ threadId: currentThread, accountId, text, model: selection.model, effort: selection.effort, cwd: state.cwd, ...(accountId === 'codex' ? { accessMode: state.accessMode } : {}), ...attachmentPayload(files) }),
     });
+    if (canApplyResult && !canApplyResult()) return true;
+    onAccepted?.(result);
     // Another account continuing a Codex conversation answers in a new harness conversation.
     if (currentThread && result.threadId && result.threadId !== currentThread) {
       if (!preserveComposer && textarea.value.trim() === text) { textarea.value = ''; textarea.style.height = 'auto'; }
@@ -246,7 +248,7 @@ export async function submitMessage(event, { allowVoice = false, textOverride = 
   }
 }
 
-export async function steerMessage(event, { textOverride = null, filesOverride = null, preserveComposer = false, fallbackToTurn = false, focusComposer = true } = {}) {
+export async function steerMessage(event, { textOverride = null, filesOverride = null, preserveComposer = false, fallbackToTurn = false, focusComposer = true, onAccepted, canApplyResult } = {}) {
   event?.preventDefault();
   if (state.sending || voice.phase !== 'idle' || !state.selectedThreadId) return;
   if (state.accessModeUpdating) { toast('Aguarde a atualização das permissões antes de enviar.', 'error'); return false; }
@@ -255,12 +257,13 @@ export async function steerMessage(event, { textOverride = null, filesOverride =
   const files = filesOverride == null ? [...state.files] : [...filesOverride];
   if (!text && !files.length) return false;
   const threadId = state.selectedThreadId;
-  const rateLimitBlock = getEffectiveRateLimitBlock();
+  const nativeCodex = state.chatAccountId === 'codex' && !threadId.startsWith('ext-');
+  const rateLimitBlock = nativeCodex ? getEffectiveRateLimitBlock() : null;
   if (rateLimitBlock) return queueDraftForRateLimit(text, files, threadId, rateLimitBlock, { preserveComposer, focusComposer });
   let fallback = false;
   state.sending = true; updateComposerControls();
   try {
-    await api(`/api/threads/${encodeURIComponent(threadId)}/steer`, {
+    const result = await api(`/api/threads/${encodeURIComponent(threadId)}/steer`, {
       method: 'POST',
       body: JSON.stringify({ text, ...attachmentPayload(files) }),
     });
@@ -270,12 +273,13 @@ export async function steerMessage(event, { textOverride = null, filesOverride =
     if (!preserveComposer && files.length === state.files.length && files.every((file, index) => state.files[index] === file)) { state.files = []; renderAttachments(); }
     state.lastExecutionEventAt = Date.now();
     state.lastExecutionActivity = 'Orientação enviada';
+    onAccepted?.(result);
     toast('Orientação enviada para a execução atual.');
     return true;
   } catch (error) {
-    if (fallbackToTurn && error.status === 409) fallback = true;
+    if (fallbackToTurn && [404, 405, 409, 501].includes(error.status)) fallback = true;
     else {
-      if (isRateLimitError(error.message)) {
+      if (nativeCodex && isRateLimitError(error.message)) {
         state.rateLimitFailure = { message: error.message, resetAt: getRateLimitBlock()?.resetAt || 0, createdAt: Date.now() };
         await refreshUsage(true).catch(() => {});
         return await queueDraftForRateLimit(text, files, threadId, getEffectiveRateLimitBlock(), { preserveComposer, focusComposer });
@@ -290,7 +294,9 @@ export async function steerMessage(event, { textOverride = null, filesOverride =
     textarea.dispatchEvent(new Event('input'));
     if (focusComposer && !touchComposer()) textarea.focus();
   }
-  if (fallback) return submitMessage(undefined, { allowVoice: true, textOverride: text, filesOverride: files, preserveComposer, focusComposer });
+  if (fallback && (!canApplyResult || canApplyResult())) {
+    return submitMessage(undefined, { allowVoice: true, textOverride: text, filesOverride: files, preserveComposer, focusComposer, onAccepted, canApplyResult });
+  }
   return false;
 }
 

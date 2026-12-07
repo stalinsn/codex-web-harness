@@ -10,9 +10,29 @@ import { codexUsage, codexWindows } from './codex-usage.mjs';
 import { runCodexSegment } from './codex-runner.mjs';
 import { reportedTokenUsage } from './parsers.mjs';
 import { PROVIDERS } from './providers.mjs';
-import { accountsDir } from './registry.mjs';
+import { accountsDir, rotationAfter } from './registry.mjs';
 
 const USAGE_FRESH_MS = 30 * 60 * 1000;
+export const PROACTIVE_HANDOFF_MARKER = '[HARNESS_HANDOFF_READY]';
+
+// Ask a streaming Claude to yield safely only if another account is actually available.
+export function requestProactiveHandoff({ event, account, controls, registry, pick }) {
+  if (event.type !== 'usage' || account.provider !== 'claude-code' || !controls || controls.proactiveRequested ||
+      !registry.rotation.proactiveHandoff || !registry.rotation.autoContinue || typeof controls.steer !== 'function') return false;
+  const now = Date.now();
+  const live = Object.values(event.windows || {}).filter((window) => Number.isFinite(window?.percent) && (!window.resetsAt || window.resetsAt * 1000 > now));
+  const percent = live.length ? Math.max(...live.map((window) => window.percent)) : event.percent;
+  if (typeof percent !== 'number' || !Number.isFinite(percent) || percent < registry.rotation.switchAtPercent) return false;
+  let available;
+  try { available = pick(rotationAfter(registry.rotation.order, account.id), { exclude: [account.id] }); } catch { return false; }
+  if (!available) return false;
+  const message = `A conta atingiu ${Math.round(percent)}% do limite configurado. Outra conta continuará esta tarefa. Pare em um ponto seguro; na resposta final apresente o objetivo, o que foi feito, arquivos alterados, decisões e próximos passos. Termine sua resposta com ${PROACTIVE_HANDOFF_MARKER}. Não afirme que a tarefa está concluída se ela não estiver.`;
+  try { if (!controls.steer(message)) return false; } catch { return false; }
+  controls.proactiveRequested = true;
+  controls.proactivePercent = percent;
+  return true;
+}
+
 const shellQuote = (value) => (/^[\w@%+=:,./-]+$/.test(value) ? value : `'${String(value).replace(/'/g, "'\\''")}'`);
 
 export class AccountService {
@@ -119,11 +139,13 @@ export class AccountService {
     const state = this.registry.stateOf(account.id);
     if (!account.enabled) return { ok: false, reason: 'Desativada' };
     if (state.loggedIn === false) return { ok: false, reason: 'Sem login' };
-    if (state.cooldownUntil > now) return { ok: false, reason: 'Aguardando a janela de uso', until: state.cooldownUntil };
+    if (state.cooldownUntil > now) return { ok: false, reason: 'Aguardando a janela de uso', until: state.cooldownUntil, usageLimited: true };
     if (this.busy.has(account.id)) return { ok: false, reason: 'Em uso por outra execução', until: now + 60 * 1000 };
+    const usage = this.currentUsage(account, now);
     const fresh = state.percentAt && now - state.percentAt < USAGE_FRESH_MS && (!state.resetsAt || state.resetsAt * 1000 > now);
-    if (fresh && this.currentUsage(account, now)?.percent >= this.registry.rotation.switchAtPercent) {
-      return { ok: false, reason: `Uso em ${Math.round(state.percent)}%`, until: state.resetsAt ? state.resetsAt * 1000 : 0 };
+    const validWindow = usage?.resetsAt && usage.resetsAt * 1000 > now;
+    if (this.registry.rotation.proactiveHandoff && (fresh || validWindow) && typeof usage?.percent === 'number' && usage.percent >= this.registry.rotation.switchAtPercent) {
+      return { ok: false, reason: `Uso em ${Math.round(usage.percent)}%`, until: usage.resetsAt ? usage.resetsAt * 1000 : 0, usageLimited: true };
     }
     return { ok: true, reason: '' };
   }
@@ -250,6 +272,7 @@ export class AccountService {
     this.emit('accounts-changed', {});
     let recordedUsage = false;
     const handleEvent = (event) => {
+      requestProactiveHandoff({ event, account, controls, registry: this.registry, pick: this.pick.bind(this) });
       if (event.type === 'usage' && account.provider !== 'codex') this.recordUsage(account.id, event.percent, event.resetsAt, event.window, event.windows).catch(() => {});
       if (!recordedUsage && event.type === 'result' && event.usage) {
         const usage = reportedTokenUsage(event.usage);

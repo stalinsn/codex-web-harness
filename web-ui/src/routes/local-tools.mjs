@@ -35,6 +35,10 @@ export function registerLocalToolRoutes(router, { localTools }) {
   router.get('/api/local-tools/minutes', async ({ res }) => json(res, 200, { items: await localTools.minutes.list() }));
   router.get(/^\/api\/local-tools\/minutes\/jobs\/([a-f0-9-]{36})$/, ({ res, params: [id] }) => json(res, 200, localTools.minutes.view(id)));
   router.get(/^\/api\/local-tools\/minutes\/([a-f0-9-]{36})$/, async ({ res, params: [id] }) => json(res, 200, await localTools.minutes.get(id)));
+  router.post('/api/local-tools/refine-text', async ({ req, res }) => {
+    const body = await readBody(req, 64 * 1024);
+    return json(res, 200, await localTools.refineText(body?.text));
+  });
   router.post('/api/local-tools/reindex', async ({ res }) => { localTools.search.backfill().catch(() => {}); return json(res, 202, { started: true }); });
   // Natural voice: GET so the phone can stream chunk after chunk; returns Ogg/Opus.
   router.get('/api/tts', async ({ res, url }) => {
