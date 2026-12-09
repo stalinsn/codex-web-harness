@@ -1,7 +1,5 @@
 // Account service: status checks, usage bookkeeping, availability and running a
 // segment on whichever provider an account uses.
-import { rm } from 'node:fs/promises';
-import { resolve, sep } from 'node:path';
 import { config } from '../config.mjs';
 import { CodexAppServer } from '../codex/app-server.mjs';
 import { httpError } from '../http/respond.mjs';
@@ -10,7 +8,7 @@ import { codexUsage, codexWindows } from './codex-usage.mjs';
 import { runCodexSegment } from './codex-runner.mjs';
 import { reportedTokenUsage } from './parsers.mjs';
 import { PROVIDERS } from './providers.mjs';
-import { accountsDir, rotationAfter } from './registry.mjs';
+import { rotationAfter } from './registry.mjs';
 
 const USAGE_FRESH_MS = 30 * 60 * 1000;
 export const PROACTIVE_HANDOFF_MARKER = '[HARNESS_HANDOFF_READY]';
@@ -295,13 +293,6 @@ export class AccountService {
       await this.registry.saveState().catch(() => {});
       this.emit('accounts-changed', {});
     }
-  }
-
-  /** Remove the account's isolated folder (its login) — only inside the harness accounts root. */
-  async forgetCredentials(account) {
-    const root = resolve(accountsDir()) + sep;
-    if (account.primary || !resolve(account.dir).startsWith(root)) throw httpError('Esta pasta não foi criada pelo harness; saia da conta pela própria CLI.', 400);
-    await rm(account.dir, { recursive: true, force: true });
   }
 
   /** Stop the app-server of a removed Codex account. */

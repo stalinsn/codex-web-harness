@@ -163,15 +163,17 @@ async function accountAction(account, action, mode = '') {
   if (action === 'connect') return openWizard({ accountId: account.id });
   if (action === 'models') return openWizard({ accountId: account.id, configureModels: true });
   if (action === 'logout') {
-    if (!window.confirm(`Sair de “${account.label}”? O login salvo desta conta na VPS será apagado; a conta continua na fila, desconectada.`)) return;
+    const { ask } = await import('./local-tools.js');
+    if (!await ask(`Sair de “${account.label}”? As conversas e sessões locais serão preservadas.`, 'Sair da conta')) return;
     applyAccounts(await api(`/api/accounts/${id}/logout`, { method: 'POST', body: '{}' }));
     return toast('Conta desconectada.');
   }
   if (action === 'reset') return applyAccounts(await api(`/api/accounts/${id}/reset-cooldown`, { method: 'POST', body: '{}' }));
   if (action === 'toggle') return applyAccounts(await api(`/api/accounts/${id}`, { method: 'POST', body: JSON.stringify({ enabled: !account.enabled }) }));
   if (action === 'remove') {
-    if (!window.confirm(`Remover “${account.label}” da fila?`)) return;
-    const forget = window.confirm('Apagar também o login salvo desta conta na VPS? (Cancelar mantém a pasta da conta.)');
+    const { ask } = await import('./local-tools.js');
+    if (!await ask(`Remover “${account.label}” da fila?`, 'Remover')) return;
+    const forget = await ask('Apagar também as credenciais salvas? As conversas e sessões locais serão preservadas.', 'Apagar credenciais');
     applyAccounts(await api(`/api/accounts/${id}${forget ? '?forget=true' : ''}`, { method: 'DELETE' }));
     return toast('Conta removida.');
   }

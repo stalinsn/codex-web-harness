@@ -1,8 +1,8 @@
 // Account set-up helpers: isolated folder preparation, CLI detection, manual tokens
 // and signing out. The primary Codex account (the chat's own login) is never touched.
 import { execFile } from 'node:child_process';
-import { copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { dirname, join, resolve, sep } from 'node:path';
+import { copyFile, mkdir, readFile, realpath, unlink, writeFile } from 'node:fs/promises';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { config } from '../config.mjs';
 import { httpError } from '../http/respond.mjs';
@@ -86,11 +86,39 @@ export async function saveManualSecret(account, value) {
   }
 }
 
-/** Sign out: wipe the account's isolated folder (tokens, caches) and recreate it empty. */
+// Only remove known credential files. Provider sessions and settings share this directory.
+const LOGIN_FILES = {
+  codex: ['auth.json'],
+  'claude-code': ['.credentials.json'],
+  antigravity: ['.gemini/antigravity-cli/antigravity-oauth-token'],
+  'gemini-cli': ['.gemini/oauth_creds.json'],
+};
+
 export async function signOut(account) {
   assertManaged(account);
-  await rm(account.dir, { recursive: true, force: true });
-  await prepareAccountDir(account);
+  const root = await realpath(accountsDir()).catch((error) => {
+    if (error.code !== 'ENOENT') throw error;
+    return null;
+  });
+  if (!root) return;
+  const dir = join(root, relative(accountsDir(), account.dir));
+  const credentials = [];
+  for (const file of [...(LOGIN_FILES[account.provider] || []), '.harness-secrets.json']) {
+    const path = join(dir, file);
+    try {
+      if (await realpath(dirname(path)) !== dirname(path)) {
+        throw httpError('A pasta de credenciais usa um link simbólico. Saia da conta pela própria CLI.', 400);
+      }
+      credentials.push(path);
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
+  }
+  for (const path of credentials) {
+    await unlink(path).catch((error) => {
+      if (error.code !== 'ENOENT') throw error;
+    });
+  }
 }
 
 export { assertManaged };

@@ -29,7 +29,7 @@ function dialog(title, { wide = false } = {}) {
 }
 
 /** The app's own confirmation (design system: no browser alert/confirm). Resolves true/false. */
-function ask(message, okLabel = 'Confirmar') {
+export function ask(message, okLabel = 'Confirmar') {
   return new Promise((resolve) => {
     const { el, body } = dialog('Confirmar');
     let answered = false;

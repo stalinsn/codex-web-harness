@@ -47,7 +47,8 @@ export function registerAccountRoutes(router, { accounts, logins }) {
     if (!account) return fail(res, 404, 'Conta não encontrada.');
     if (accounts.busy.has(id)) return fail(res, 409, 'A conta está executando uma tarefa. Pare a tarefa antes de removê-la.');
     accounts.dropAccount(account);
-    if (url.searchParams.get('forget') === 'true') await accounts.forgetCredentials(account);
+    logins.stopAccount(id, 'A conta foi removida.');
+    if (url.searchParams.get('forget') === 'true') await signOut(account);
     await accounts.registry.remove(id);
     return json(res, 200, await snapshot());
   });
