@@ -38,6 +38,10 @@ export const icons = {
   microphone: '<rect x="9" y="2.5" width="6" height="12" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V22m-4 0h8"/>',
   wave: '<path d="M3 12h2m3-5v10m4-13v16m4-11v6m4-3h1"/>',
   spellcheck: '<path d="m4 16 4-11 4 11M5.5 12h5"/><path d="m13 15 3 3 5-7"/>',
+  speaker: '<path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z"/><path d="M15.5 9a4 4 0 0 1 0 6m2.5-8.5a7.5 7.5 0 0 1 0 11"/>',
+  quote: '<path d="M5 18v-4.5C5 9.5 6.8 7 10 6M14 18v-4.5c0-4 1.8-6.5 5-7.5"/><path d="M5 13.5h4V18H5zM14 13.5h4V18h-4z"/>',
+  copy: '<rect x="8.5" y="8.5" width="12" height="12" rx="2.5"/><path d="M15.5 8.5V6a2.5 2.5 0 0 0-2.5-2.5H6A2.5 2.5 0 0 0 3.5 6v7A2.5 2.5 0 0 0 6 15.5h2.5"/>',
+  check: '<path d="m5 12.5 4.5 4.5L19 7.5"/>',
   stop: '<rect x="6" y="6" width="12" height="12" rx="2"/>',
 };
 

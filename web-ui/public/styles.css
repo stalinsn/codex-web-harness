@@ -2046,7 +2046,16 @@ input[type="radio"]:disabled { opacity: .5; cursor: not-allowed; }
 .lt-minutes-timer { font: 600 44px ui-monospace, monospace; text-align: center; margin: 12px 0 4px; }
 .lt-markdown { line-height: 1.55; } .lt-markdown h1 { font-size: 20px; } .lt-markdown h2 { font-size: 16px; margin-top: 14px; }
 .lt-center-card { display: flex; flex-wrap: wrap; gap: 8px; } .lt-center-card .lt-btn.primary { flex: 1 1 100%; justify-content: center; }
-.lt-answer-actions { display: inline-flex; gap: 6px; margin-left: 8px; flex-wrap: wrap; }
+.message.assistant .message-meta:has(.lt-answer-actions) { display: flex; align-items: center; gap: 10px; padding: 0; border: 0; background: none; color: #858691; font-size: 10.5px; }
+.lt-answer-actions { display: inline-flex; gap: 2px; flex-wrap: wrap; opacity: .72; transition: opacity .15s; }
+.message.assistant:hover .lt-answer-actions, .lt-answer-actions:focus-within { opacity: 1; }
+.lt-act { display: inline-flex; align-items: center; gap: 5px; height: 28px; padding: 0 9px; border: 0; border-radius: 8px; background: transparent; color: #9a9eab; font: inherit; font-size: 12px; cursor: pointer; transition: background .15s, color .15s; }
+.lt-act svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+.lt-act:hover { background: rgba(255,255,255,.06); color: #e4e6ee; }
+.lt-act:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.lt-act.on { color: var(--accent); background: rgba(120,150,255,.1); }
+.lt-act.done { color: #6fcf97; }
+@media (max-width: 600px) { .lt-act span { display: none; } .lt-act { width: 32px; padding: 0; justify-content: center; } }
 .lt-thread-summary { display: block; font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px; width: 100%; }
 .lt-semantic { display: flex; flex-direction: column; gap: 6px; padding: 0 10px 8px; }
 .lt-semantic-item { text-align: left; background: #151926; border: 1px solid #2a3150; border-radius: 10px; color: var(--text); padding: 8px 10px; cursor: pointer; display: flex; flex-direction: column; gap: 2px; }

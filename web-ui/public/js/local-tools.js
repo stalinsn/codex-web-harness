@@ -5,7 +5,7 @@
 import { api } from './api.js';
 import { PREFIX } from './config.js';
 import { addFiles, steerMessage, submitMessage } from './composer.js';
-import { $, installIcons, toast } from './dom.js';
+import { $, icons, installIcons, toast } from './dom.js';
 import { markdown } from './markdown.js';
 import { state, voice as recording } from './state.js';
 
@@ -88,7 +88,7 @@ function stopSpeaking() {
   if (voice.speech) { window.speechSynthesis.cancel(); voice.speech = null; }
   voice.release?.();
   voice.release = null;
-  if (voice.button) { voice.button.textContent = '🔊 Ouvir'; voice.button = null; }
+  if (voice.button) { setAction(voice.button, 'speaker', 'Ouvir'); voice.button.classList.remove('on'); voice.button = null; }
 }
 
 async function speak(md, btn) {
@@ -96,7 +96,7 @@ async function speak(md, btn) {
   if (voice.playing && voice.button === btn) { stopSpeaking(); return; }
   stopSpeaking();
   const text = plainForSpeech(md); if (!text) return;
-  const session = voice.session; voice.playing = true; voice.button = btn; if (btn) btn.textContent = '■ Parar';
+  const session = voice.session; voice.playing = true; voice.button = btn; if (btn) { setAction(btn, 'stop', 'Parar'); btn.classList.add('on'); }
   const parts = speechChunks(text);
   const fetchPart = (i) => i < parts.length ? fetch(`${PREFIX}/api/tts?text=${encodeURIComponent(parts[i])}`, { credentials: 'same-origin' })
     .then((response) => response.ok ? response.blob() : null).catch(() => null) : null;
@@ -141,6 +141,17 @@ async function speak(md, btn) {
 }
 
 // ───────────────────────── Answer actions ─────────────────────────
+function setAction(b, icon, label) {
+  b.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true">${icons[icon]}</svg><span>${esc(label)}</span>`;
+}
+
+function actionButton(icon, label, title, onClick) {
+  const b = document.createElement('button');
+  b.type = 'button'; b.className = 'lt-act'; b.title = title; b.setAttribute('aria-label', title);
+  setAction(b, icon, label); b.addEventListener('click', onClick);
+  return b;
+}
+
 function decorateMessage(row) {
   if (row.dataset.ltDecorated || !row.classList.contains('assistant') || row.dataset.finalAnswer === 'false') return;
   const meta = row.querySelector('.message-meta'); const content = row.querySelector('.message-content');
@@ -148,10 +159,14 @@ function decorateMessage(row) {
   row.dataset.ltDecorated = '1';
   const bar = document.createElement('span'); bar.className = 'lt-answer-actions';
   const text = () => content.innerText.trim();
-  const listen = button('🔊 Ouvir', () => speak(text(), listen), { small: true });
+  const listen = actionButton('speaker', 'Ouvir', 'Ouvir resposta em voz alta', () => speak(text(), listen));
+  const copy = actionButton('copy', 'Copiar', 'Copiar resposta', () => navigator.clipboard.writeText(text()).then(() => {
+    setAction(copy, 'check', 'Copiado'); copy.classList.add('done');
+    setTimeout(() => { setAction(copy, 'copy', 'Copiar'); copy.classList.remove('done'); }, 1600);
+  }, () => toast('Não foi possível copiar.')));
   bar.append(listen,
-    button('❝ Citar', () => insertIntoComposer(`${text().split('\n').filter(Boolean).slice(0, 4).map((l) => `> ${l.slice(0, 200)}`).join('\n')}\n\n`), { small: true }),
-    button('⧉ Copiar', () => navigator.clipboard.writeText(text()).then(() => toast('Resposta copiada.')), { small: true }));
+    actionButton('quote', 'Citar', 'Citar no campo de mensagem', () => insertIntoComposer(`${text().split('\n').filter(Boolean).slice(0, 4).map((l) => `> ${l.slice(0, 200)}`).join('\n')}\n\n`)),
+    copy);
   meta.append(bar);
 }
 
