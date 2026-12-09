@@ -100,6 +100,7 @@ export function updateComposerControls() {
     : voice.phase === 'ready' ? voice.transcriptInserted ? 'Revise sua transcrição e toque em Enviar texto' : 'Prévia pronta · ouça e toque em Enviar áudio'
     : state.busy ? 'Em execução · sua próxima mensagem entra na fila'
     : touchComposer() ? 'Escreva ou grave sua mensagem' : 'Enter envia · Shift+Enter cria uma linha';
+  $('#composerForm')?.classList.toggle('composer-idle', !limitBlocked && voice.phase !== 'ready' && voice.phase !== 'transcribing' && voice.phase !== 'recording' && !state.busy);
   if ($('#composerFootnote')) $('#composerFootnote').textContent = limitBlocked ? 'As mensagens e anexos ficam salvos na fila deste navegador e serão tentados quando o limite liberar.' : voice.phase === 'ready' ? voice.transcriptInserted ? 'Revise o texto acima e toque em Enviar texto.' : 'Ouça a prévia. Enviar áudio manda a gravação; Transcrever coloca o texto para revisão.' : voice.phase === 'transcribing' ? 'O áudio é processado na VPS. O player continua disponível e o texto aparece aqui ao terminar.' : state.busy ? 'Use Orientar agora para enviar uma instrução à execução atual.' : 'Grave, ouça e envie sua mensagem de voz.';
 
 }

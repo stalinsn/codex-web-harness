@@ -2181,3 +2181,18 @@ input[type="radio"]:disabled { opacity: .5; cursor: not-allowed; }
 #activeAccountRow.working small { color: #6fcf97; }
 @keyframes account-pulse { 0% { transform: scale(.9); opacity: .9; } 100% { transform: scale(1.35); opacity: 0; } }
 @media (prefers-reduced-motion: reduce) { #activeAccountRow.working .active-account-avatar::after { animation: none; opacity: .7; } }
+
+/* UI polish: quieter list tags, empty projects and idle composer hints */
+.thread-account-tag:not(.provider-task) { width: 8px; height: 8px; max-width: none; padding: 0; font-size: 0; border: 0; border-radius: 50%; background: var(--provider-color, #b59aff); align-self: center; }
+.project-item.project-empty:not(.active) { opacity: .5; }
+.project-item.project-empty:not(.active):hover { opacity: 1; }
+.composer-idle #composerHint, .composer-idle ~ #composerFootnote, .composer-idle #composerFootnote { opacity: 0; transition: opacity .2s; }
+.composer-idle:focus-within #composerHint { opacity: 1; }
+
+/* New conversation straight inside a project */
+.project-new-chat { display: grid; width: 24px; height: 24px; flex: none; place-items: center; padding: 0; border: 0; border-radius: 6px; background: transparent; color: #8e909a; cursor: pointer; opacity: 0; transition: opacity .15s, background .15s, color .15s; }
+.project-new-chat .icon, .project-new-chat svg { width: 14px; height: 14px; }
+.project-new-chat svg { fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; }
+.project-tree-row:hover .project-new-chat, .project-new-chat:focus-visible, .project-item.active ~ .project-new-chat { opacity: 1; }
+.project-new-chat:hover { background: #2c2d33; color: #f0f1f5; }
+@media (hover: none) { .project-new-chat { opacity: .8; } }

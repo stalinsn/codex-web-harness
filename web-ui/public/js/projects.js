@@ -264,7 +264,7 @@ export function renderProjects() {
       localStorage.setItem('codex-unassigned-expanded', 'true');
       selectProject('');
     });
-    unassignedRow.append(unassignedToggle, unassignedButton);
+    unassignedRow.append(unassignedToggle, unassignedButton, newChatButton('Sem projeto', () => selectProject('')));
     unassignedNode.append(unassignedRow);
     const unassignedChildren = document.createElement('div');
     unassignedChildren.className = 'project-tree-children';
@@ -316,6 +316,7 @@ export function renderProjects() {
     const count = document.createElement('span');
     count.className = 'project-count';
     count.textContent = String(state.threads.filter((thread) => threadBelongsToProject(thread, project)).length);
+    if (count.textContent === '0') button.classList.add('project-empty');
     button.append(label, count);
     button.addEventListener('click', () => selectProject(project.id));
     const colorButton = document.createElement('button');
@@ -328,7 +329,7 @@ export function renderProjects() {
     if (projectColor(project)) colorSwatch.style.setProperty('--project-color', projectColor(project));
     colorButton.append(colorSwatch);
     colorButton.addEventListener('click', () => openProjectColorMenu(project, colorButton));
-    row.append(toggle, button, colorButton);
+    row.append(toggle, button, newChatButton(project.name, () => selectProject(project.id)), colorButton);
     node.append(row);
 
     const children = document.createElement('div');
@@ -380,6 +381,15 @@ export function renderProjects() {
 
 export function revealProjectThread(threadId) {
   pendingThreadRevealId = threadId || '';
+}
+
+function newChatButton(name, onClick) {
+  const b = document.createElement('button');
+  b.type = 'button'; b.className = 'project-new-chat';
+  b.title = `Nova conversa em ${name}`; b.setAttribute('aria-label', b.title);
+  b.innerHTML = '<span class="icon" data-icon="plus"></span>';
+  b.addEventListener('click', (event) => { event.stopPropagation(); onClick(); newChat(); });
+  return b;
 }
 
 export function selectProject(id, { folderPath = null, updateActiveThread = false } = {}) {
