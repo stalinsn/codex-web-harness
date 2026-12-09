@@ -189,7 +189,7 @@ function handleCodexNotification(message) {
 export function connectEvents() {
   const events = new EventSource(`${PREFIX}/api/events`, { withCredentials: true });
   events.onopen = () => {
-    setConnection(true, 'Codex conectado');
+    setConnection(true, 'Conectado');
     reconnectServerTerminal();
     refreshThreadList().then(() => syncExecutionState()).catch(() => {});
   };

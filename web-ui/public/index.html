@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="theme-color" content="#191a1d" />
     <meta name="description" content="Converse com o Codex na sua VPS." />
-    <title>Codex Web Harness</title>
+    <title>Web Harness</title>
     <link rel="manifest" href="/codex-agent/manifest.webmanifest" />
     <link rel="stylesheet" href="/codex-agent/styles.css" />
   </head>
@@ -17,10 +17,10 @@
     </main>
     <main class="auth-screen" id="authScreen" aria-labelledby="authTitle" hidden>
       <div class="auth-layout">
-        <section class="auth-promo" aria-label="Codex Web Harness">
-          <a class="auth-brand" href="/codex-agent/" aria-label="Codex Web Harness">
+        <section class="auth-promo" aria-label="Web Harness">
+          <a class="auth-brand" href="/codex-agent/" aria-label="Web Harness">
             <span class="brand-mark large"><svg viewBox="0 0 32 32"><path d="M16 3.2 27.1 9.6v12.8L16 28.8 4.9 22.4V9.6L16 3.2Z"/><path d="m11.2 11.2 4.8 4.8-4.8 4.8M20.8 11.2 16 16l4.8 4.8"/></svg></span>
-            <span><strong>Codex</strong><small>Web Harness</small></span>
+            <span><strong>Web Harness</strong><small>Nyxrooms</small></span>
           </a>
           <div class="auth-promo-copy">
             <span class="auth-kicker"><span class="auth-kicker-dot"></span> AMBIENTE PRIVADO</span>
@@ -88,9 +88,9 @@
       <div class="mobile-scrim" id="mobileScrim"></div>
       <aside class="sidebar" id="sidebar" aria-label="Navegação e histórico">
         <div class="sidebar-top">
-          <a class="brand" href="/codex-agent/" aria-label="Codex Web Harness início">
+          <a class="brand" href="/codex-agent/" aria-label="Web Harness início">
             <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 32 32"><path d="M16 3.2 27.1 9.6v12.8L16 28.8 4.9 22.4V9.6L16 3.2Z"/><path d="m11.2 11.2 4.8 4.8-4.8 4.8M20.8 11.2 16 16l4.8 4.8"/></svg></span>
-            <span><strong>Codex</strong><small>Web Harness</small></span>
+            <span><strong>Web Harness</strong><small>Nyxrooms</small></span>
           </a>
           <button class="icon-button sidebar-close" id="closeSidebar" aria-label="Fechar menu"></button>
         </div>
@@ -116,8 +116,8 @@
           <nav class="thread-list" id="threadList" aria-label="Conversas recentes"></nav>
         </div>
         <div class="sidebar-bottom">
-          <div class="connection-status"><span class="status-dot" id="connectionDot"></span><span id="connectionText">Conectando ao Codex…</span></div>
-          <div class="user-row"><span class="avatar">C</span><span><strong>Conta Codex</strong><small>Acesso privado</small></span><button class="logout-button" id="logoutButton" type="button">Sair</button></div>
+          <div class="connection-status"><span class="status-dot" id="connectionDot"></span><span id="connectionText">Conectando…</span></div>
+          <div class="user-row" id="activeAccountRow"><span class="avatar active-account-avatar" id="activeAccountAvatar">·</span><span><strong id="activeAccountName">Conta</strong><small id="activeAccountState">Pronta</small></span><button class="logout-button" id="logoutButton" type="button">Sair</button></div>
         </div>
       </aside>
 
@@ -145,7 +145,7 @@
         <header class="topbar">
           <div class="topbar-left">
             <button class="icon-button menu-button" id="openSidebar" aria-label="Abrir menu"></button>
-            <div class="breadcrumb"><span>Codex</span><span class="breadcrumb-separator">/</span><strong id="activeTitle">Novo chat</strong><span class="conversation-context" id="conversationContext">Geral · sem projeto</span></div>
+            <div class="breadcrumb"><span>Harness</span><span class="breadcrumb-separator">/</span><strong id="activeTitle">Novo chat</strong><span class="conversation-context" id="conversationContext">Geral · sem projeto</span></div>
           </div>
           <div class="topbar-actions">
             <button class="icon-button usage-toggle" id="toggleUsage" aria-label="Abrir painel de uso" title="Uso e ambiente"><span class="icon" data-icon="chart"></span></button>

@@ -20,7 +20,7 @@ export function setupComposerViewport() {
 
 export function setConnection(online, message) {
   $('#connectionDot').className = `status-dot ${online ? 'online' : 'offline'}`;
-  $('#connectionText').textContent = message || (online ? 'Codex conectado' : 'Reconectando…');
+  $('#connectionText').textContent = message || (online ? 'Conectado' : 'Reconectando…');
 }
 
 export function showInspector(show) {

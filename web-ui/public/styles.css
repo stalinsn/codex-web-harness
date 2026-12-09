@@ -2171,3 +2171,13 @@ input[type="radio"]:disabled { opacity: .5; cursor: not-allowed; }
   .send-button .icon { background: transparent; }
   .steer-button, .stop-turn { min-height: 32px; padding: 0 10px 0 8px; }
 }
+
+/* Active account in the sidebar footer */
+.active-account-avatar { position: relative; }
+.active-account-avatar[data-provider="claude-code"] { background: #d97757; color: #fff; }
+.active-account-avatar[data-provider="codex"] { background: #3a3d48; color: #e6e8ef; }
+.active-account-avatar[data-provider="antigravity"] { background: #4b7bec; color: #fff; }
+#activeAccountRow.working .active-account-avatar::after { content: ''; position: absolute; inset: -3px; border-radius: inherit; border: 2px solid currentColor; color: #6fcf97; animation: account-pulse 1.6s ease-out infinite; }
+#activeAccountRow.working small { color: #6fcf97; }
+@keyframes account-pulse { 0% { transform: scale(.9); opacity: .9; } 100% { transform: scale(1.35); opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { #activeAccountRow.working .active-account-avatar::after { animation: none; opacity: .7; } }

@@ -101,7 +101,7 @@ export async function bootstrap() {
     if (startupProject) updateWorkingDirectory(startupProject.cwd);
     else if (!state.cwd) updateWorkingDirectory(state.defaultCwd);
     (data.pending || []).forEach((request) => state.pendingApprovals.set(String(request.id), request));
-    populateModels(); renderUsage(); renderProjects(); renderThreads(); setConnection(true, 'Codex conectado');
+    populateModels(); renderUsage(); renderProjects(); renderThreads(); setConnection(true, 'Conectado');
     syncLabelColors().catch((error) => toast(`Não foi possível sincronizar as cores das etiquetas com a VPS: ${error.message}`, 'error'));
     loadDeferredQueue().then(() => {
       if (state.deferredQueueItems.length) maybeDrainDeferredQueue().catch(() => {});

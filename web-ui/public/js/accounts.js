@@ -71,8 +71,24 @@ function usageMeter(account) {
   return `<div class="meter-track account-meter" title="${Math.round(percent)}% usado"><div class="meter-fill ${tone}" style="width:${percent}%"></div></div>`;
 }
 
+export function renderActiveAccount() {
+  const name = $('#activeAccountName'); if (!name) return;
+  const busy = state.accounts.find((a) => a.busyWith);
+  const chosen = state.accounts.find((a) => a.id === state.chatAccountId) || state.accounts[0];
+  const account = busy || chosen;
+  const working = Boolean(busy) || state.busy;
+  const label = account?.label || 'Conta';
+  name.textContent = label;
+  $('#activeAccountAvatar').textContent = label.trim().charAt(0).toUpperCase() || '·';
+  $('#activeAccountAvatar').dataset.provider = account?.provider || '';
+  $('#activeAccountState').textContent = working ? 'Trabalhando…' : account ? 'Pronta para a próxima' : 'Sem conta conectada';
+  $('#activeAccountRow').classList.toggle('working', working);
+  $('#activeAccountRow').title = account ? [account.label, account.providerLabel, account.model].filter(Boolean).join(' · ') : '';
+}
+
 export function renderAccounts() {
   renderInspectorSummary();
+  renderActiveAccount();
   populateAccountSelect();
   const list = $('#accountList');
   if (!list) return;
@@ -230,5 +246,6 @@ export function bindAccountEvents() {
   $('#autoContinue').addEventListener('change', () => saveRotation({ autoContinue: $('#autoContinue').checked }));
   $('#addAccount').addEventListener('click', () => openWizard());
   installIcons($('.accounts-card'));
+  setInterval(renderActiveAccount, 2000);
   setInterval(() => { if (!document.hidden && state.accounts.some((account) => account.cooldownUntil)) renderAccounts(); }, 60_000);
 }
