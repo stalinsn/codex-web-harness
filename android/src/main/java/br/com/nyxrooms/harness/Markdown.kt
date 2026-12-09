@@ -13,7 +13,7 @@ import android.widget.LinearLayout
 
 /**
  * Small, escape-free Markdown renderer for assistant messages (native Views, no WebView):
- * headings, lists, quotes, code blocks, tables (monospace), inline code/bold/italic/links,
+ * headings, lists, quotes, code blocks, tables (native grid), inline code/bold/italic/links,
  * local project images as thumbnails and local .html links as preview cards — the same
  * conventions as the Web Harness.
  */
@@ -127,23 +127,31 @@ class Markdown(
     }
 
     private fun tableBlock(lines: List<String>): View {
+        val align = lines[1].trim().trim('|').split('|').map { val t = it.trim(); if (t.endsWith(":") && t.startsWith(":")) 1 else if (t.endsWith(":")) 2 else 0 }
         val rows = lines.filterIndexed { index, _ -> index != 1 }.map { line ->
-            line.trim().trim('|').split(Regex("(?<!\\\\)\\|")).map { it.trim().replace("\\|", "|").replace("**", "").replace("`", "") }
+            line.trim().removePrefix("|").removeSuffix("|").split(Regex("(?<!\\\\)\\|")).map { it.trim().replace("\\|", "|") }
         }
         val columns = rows.maxOf { it.size }
-        val widths = (0 until columns).map { c -> rows.maxOf { it.getOrElse(c) { "" }.length }.coerceAtMost(40) }
-        val text = SpannableStringBuilder()
+        val grid = android.widget.TableLayout(kit.a)
         rows.forEachIndexed { r, cells ->
-            val start = text.length
-            text.append(cells.mapIndexed { c, cell -> cell.take(40).padEnd(widths[c]) }.joinToString("  │ ").trimEnd()).append('\n')
-            if (r == 0) {
-                text.setSpan(StyleSpan(Typeface.BOLD), start, text.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                text.append(widths.joinToString("──┼─") { "─".repeat(it) }).append('\n')
+            val tr = android.widget.TableRow(kit.a)
+            if (r == 0) tr.setBackgroundColor(0xff1d1f27.toInt()) else if (r % 2 == 0) tr.setBackgroundColor(0xff181a20.toInt())
+            for (c in 0 until columns) {
+                val cell = inline(cells.getOrElse(c) { "" }, 13f, bold = r == 0).apply {
+                    setPadding(kit.dp(12), kit.dp(8), kit.dp(12), kit.dp(8))
+                    maxWidth = kit.dp(240); minWidth = kit.dp(72)
+                    gravity = when (align.getOrElse(c) { 0 }) { 1 -> android.view.Gravity.CENTER_HORIZONTAL; 2 -> android.view.Gravity.END; else -> android.view.Gravity.START }
+                }
+                tr.addView(cell)
             }
+            grid.addView(tr)
+            grid.addView(View(kit.a).apply { setBackgroundColor(if (r == 0) 0xff4a4e5c.toInt() else C.LINE) }, android.widget.TableLayout.LayoutParams(MATCH, kit.dp(1)))
         }
         return HorizontalScrollView(kit.a).apply {
             background = kit.shape(0xff15161a.toInt(), 10, 1, C.LINE)
-            addView(kit.text(text.trimEnd(), 12f, C.TX, mono = true).apply { setPadding(kit.dp(12), kit.dp(10), kit.dp(12), kit.dp(10)); setTextIsSelectable(true) })
+            clipToOutline = true
+            isHorizontalScrollBarEnabled = false
+            addView(grid)
         }
     }
 
