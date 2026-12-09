@@ -51,6 +51,8 @@ function claudeParser() {
   let messageId = 'm0';
   const streamedText = new Map();
   const completedText = new Set();
+  const streamedReasoning = new Map();
+  const completedReasoning = new Set();
   return function parseClaude(line) {
     let event;
     try { event = JSON.parse(line); } catch { return [{ type: 'text', text: line, key: `raw:${Math.random()}` }]; }
@@ -69,7 +71,10 @@ function claudeParser() {
           streamedText.set(key, (streamedText.get(key) || '') + inner.delta.text);
           return [{ type: 'text', text: inner.delta.text, key, delta: true }];
         }
-        if (inner.delta?.type === 'thinking_delta' && inner.delta.thinking) return [{ type: 'reasoning', text: inner.delta.thinking, key, delta: true }];
+        if (inner.delta?.type === 'thinking_delta' && inner.delta.thinking) {
+          streamedReasoning.set(key, (streamedReasoning.get(key) || '') + inner.delta.thinking);
+          return [{ type: 'reasoning', text: inner.delta.thinking, key, delta: true }];
+        }
         return [];
       }
       case 'assistant': {
@@ -88,7 +93,15 @@ function claudeParser() {
             completedText.add(textKey);
             return [{ type: 'text', text: block.text, key: textKey }];
           }
-          if (block.type === 'thinking' && block.thinking) return [{ type: 'reasoning', text: block.thinking, key }];
+          if (block.type === 'thinking' && block.thinking) {
+            // Claude can reindex the completed block when it emits the assistant envelope.
+            const matchingStream = [...streamedReasoning].find(([streamKey, text]) =>
+              (streamKey.startsWith(`${id}:`) || streamKey.startsWith(`${messageId}:`))
+              && !completedReasoning.has(streamKey) && text === block.thinking);
+            const reasoningKey = streamedReasoning.get(key) === block.thinking ? key : matchingStream?.[0] || key;
+            completedReasoning.add(reasoningKey);
+            return [{ type: 'reasoning', text: block.thinking, key: reasoningKey }];
+          }
           if (block.type === 'tool_use') return [{ type: 'tool', id: block.id || key, name: block.name, input: block.input || {}, detail: short(block.input?.command || block.input?.file_path || block.input) }];
           return [];
         }));

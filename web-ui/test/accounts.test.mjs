@@ -48,6 +48,21 @@ test('claude stream-json: session, text, tools, limit and result', () => {
   assert.equal(result[1].ok, false);
 });
 
+test('Claude reuses the streamed reasoning item when the final envelope reindexes the block', () => {
+  const parse = getParser('claude');
+  const stream = (event) => parse(JSON.stringify({ type: 'stream_event', event }));
+  stream({ type: 'message_start', message: { id: 'stream-message' } });
+  const first = stream({ type: 'content_block_delta', index: 2, delta: { type: 'thinking_delta', thinking: 'Uma ' } })[0];
+  const second = stream({ type: 'content_block_delta', index: 2, delta: { type: 'thinking_delta', thinking: 'etapa.' } })[0];
+  const [final, separate] = parse(JSON.stringify({ type: 'assistant', message: {
+    id: 'final-message', content: [{ type: 'thinking', thinking: 'Uma etapa.' }, { type: 'thinking', thinking: 'Outra etapa.' }],
+  } }));
+  assert.equal(final.key, first.key);
+  assert.equal(second.key, first.key);
+  assert.equal(final.text, first.text + second.text);
+  assert.notEqual(separate.key, final.key);
+});
+
 test('generic JSONL (Gemini/Antigravity) and quota detection', () => {
   const parse = getParser('generic');
   assert.deepEqual(parse('{"type":"init","session_id":"g1"}'), [{ type: 'session', sessionId: 'g1' }]);

@@ -5,6 +5,7 @@ import { effortLabel, formatDuration } from './format.js';
 import { markdown } from './markdown.js';
 import { scrollConversation } from './messages.js';
 import { state } from './state.js';
+import { responderFor } from './responders.js';
 
 function formatActivityOutput(value) {
   if (typeof value === 'string') {
@@ -188,14 +189,18 @@ function ensureReasoningGroup(turnId, append = true, itemId = '') {
 }
 
 export function updateReasoningGroup(group) {
-  const visibleParts = [...group.parts.values()].filter((part) => part.text.trim());
-  visibleParts.forEach((part, index) => {
-    part.number.textContent = `Etapa ${index + 1}`;
-    part.row.hidden = false;
-    part.body.innerHTML = markdown(part.text);
-  });
+  const visibleParts = [];
+  const isClaude = responderFor(group.turnId).provider === 'claude-code';
+  let lastText = '';
   for (const part of group.parts.values()) {
-    if (!part.text.trim()) part.row.hidden = true;
+    const text = part.text.trim();
+    // Older Claude turns may already contain both the streamed item and its final copy.
+    part.row.hidden = !text || (isClaude && text === lastText);
+    if (part.row.hidden) continue;
+    lastText = text;
+    visibleParts.push(part);
+    part.number.textContent = `Etapa ${visibleParts.length}`;
+    part.body.innerHTML = markdown(part.text);
   }
   group.card.hidden = visibleParts.length === 0;
   group.title.textContent = `Resumo do raciocínio · ${visibleParts.length} ${visibleParts.length === 1 ? 'etapa' : 'etapas'}`;
