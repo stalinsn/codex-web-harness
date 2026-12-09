@@ -308,9 +308,16 @@ export function applyChatAccount() {
   }
 }
 
-export function setChatAccount(accountId) {
+export function threadChatAccount(threadId) {
+  return loadChatPreference(`codex-thread-account:${threadId}`);
+}
+
+export function setChatAccount(accountId, { remember = false } = {}) {
   state.chatAccountId = accountId || 'codex';
-  try { localStorage.setItem('codex-chat-account', state.chatAccountId); } catch { /* optional */ }
+  if (remember) {
+    saveChatPreference('codex-chat-account', state.chatAccountId);
+    if (state.selectedThreadId) saveChatPreference(`codex-thread-account:${state.selectedThreadId}`, state.chatAccountId);
+  }
   const select = $('#accountSelect');
   if (select && [...select.options].some((option) => option.value === state.chatAccountId)) select.value = state.chatAccountId;
   syncComposerSelect(select);

@@ -30,3 +30,12 @@ export function responderFor(turnId = '') {
   const account = state.accounts.find((item) => item.id === thread?.accountId);
   return account ? { id: account.id, label: account.label, provider: account.provider } : { id: '', label: 'Assistente', provider: 'custom' };
 }
+
+/** The running turn can use a different account from the conversation's default. */
+export function activeThreadResponder(thread) {
+  const fromTurn = state.activeThreadAccounts.get(thread?.id) || thread?.activeAccount;
+  if (fromTurn) return fromTurn;
+  if (!String(thread?.id || '').startsWith('ext-')) return CODEX;
+  return state.accounts.find((account) => account.id === thread.accountId)
+    || (thread.accountId ? { id: thread.accountId, label: thread.accountId, provider: thread.provider } : null);
+}

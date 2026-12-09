@@ -237,7 +237,7 @@ export function bindEvents() {
   });
   $('#steerButton').addEventListener('click', steerMessage);
   $('#modelSelect').addEventListener('change', () => setComposerModel($('#modelSelect').value));
-  $('#accountSelect').addEventListener('change', () => { setChatAccount($('#accountSelect').value); updateComposerControls(); });
+  $('#accountSelect').addEventListener('change', () => { setChatAccount($('#accountSelect').value, { remember: true }); updateComposerControls(); });
   $('#effortSelect').addEventListener('change', () => setComposerEffort($('#effortSelect').value));
   $('#cwdControl').addEventListener('click', () => { closeComposerOptions(); $('#cwdInput').value = state.cwd; $('#pathDialog').showModal(); });
   $('#pathForm').addEventListener('submit', (event) => {

@@ -61,6 +61,9 @@ class MainActivity : Activity() {
     private var dictationThread = ""
     private var dictationDraft = ""
     private var accountId = "codex"
+    private var activeAccountReadPending = false
+    private var otherActiveAccounts = emptyList<String>()
+    private lateinit var parallelAccountText: TextView
     private var model = ""
     private var effort = ""
     private var next = ""
@@ -124,6 +127,7 @@ class MainActivity : Activity() {
                 TAB_CHAT -> if (threadId.isNotEmpty()) { readHistory(silent = true); pollCount++; if (isLocal() || running() || queue.isNotEmpty() || pollCount % 4 == 0) readQueue(); if (pollCount % 4 == 0) readContext(); if (!isLocal() && running() && pollCount % 2 == 0) readApprovals() }
                 TAB_TASKS -> if (pollCount++ % 3 == 0) tasksTab(refreshOnly = true)
             }
+            if (tab == TAB_CHAT && pollCount % 4 == 0) readOtherActiveAccounts()
             if (tab >= 0) maybeCheckUpdate()
             // Faster while a reply is being produced or a message is in flight; relaxed otherwise.
             val active = tab == TAB_CHAT && (running() || pendingBubble != null || sendingMessage)
@@ -144,6 +148,7 @@ class MainActivity : Activity() {
         effort = prefs.getString("effort", "") ?: ""
         threadId = prefs.getString("threadId", "") ?: ""
         threadTitle = prefs.getString("threadTitle", "") ?: ""
+        if (threadId.isNotEmpty()) restoreThreadSelection(threadId)
         setContentView(ui.column().apply {
             setBackgroundColor(C.BG); gravity = Gravity.CENTER
             addView(ui.text("Conectando ao Nyxrooms…", 15f, C.TX2))
@@ -243,7 +248,28 @@ class MainActivity : Activity() {
             clock.postDelayed(this, 1000)
         }
     }
-    private fun saveSelection() = prefs.edit().putString("accountId", accountId).putString("model", model).putString("effort", effort).apply()
+    private fun saveSelection() {
+        prefs.edit().putString("accountId", accountId).putString("model", model).putString("effort", effort).apply()
+        rememberThreadSelection(threadId)
+    }
+
+    private fun rememberThreadSelection(id: String) {
+        if (id.isBlank()) return
+        prefs.edit().putString("threadSelection:$id", obj("account" to accountId, "model" to model, "effort" to effort).toString()).apply()
+    }
+
+    private fun restoreThreadSelection(id: String, accountHint: String = "") {
+        val saved = prefs.getString("threadSelection:$id", null)?.let { runCatching { JSONObject(it) }.getOrNull() }
+        if (saved != null) {
+            accountId = saved.str("account").ifBlank { "codex" }
+            model = saved.str("model")
+            effort = saved.str("effort")
+        } else if (accountHint.isNotBlank() && accountHint != accountId) {
+            accountId = accountHint
+            model = ""
+            effort = ""
+        }
+    }
     private fun saveThread() {
         prefs.edit().putString("threadId", threadId).putString("threadTitle", threadTitle).apply()
         if (threadId.isNotEmpty() && threadTitle.isNotBlank()) rememberTitles(mapOf(threadId to threadTitle))
@@ -544,7 +570,7 @@ class MainActivity : Activity() {
         turnViews.clear(); daySeparators.clear(); streams.clear(); streamDone.clear(); clearLiveBubble()
         older = emptyList(); latest = emptyList(); queue = emptyList(); next = ""; rendered = ""; contextSnapshot = null; accessMode = ""; expanded.clear(); collapsed.clear()
         loadHistoryCache(id)
-        if (accountHint.isNotEmpty() && account(accountHint) != null) accountId = accountHint
+        restoreThreadSelection(id, accountHint.ifBlank { if (id.startsWith("ext-")) "" else "codex" })
         saveThread()
         show(TAB_CHAT)
     }
@@ -582,6 +608,9 @@ class MainActivity : Activity() {
         }
         live.addView(stopButton)
         root.addView(live, ui.lp(start = 12, end = 12, top = 10))
+        parallelAccountText = ui.text("", 11.5f, C.TX3).apply { visibility = View.GONE }
+        root.addView(parallelAccountText, ui.lp(start = 24, end = 16, top = 4))
+        readOtherActiveAccounts()
         contextBox = ui.column()
         root.addView(contextBox, ui.lp(start = 12, end = 12, top = 6))
         drawContext()
@@ -752,10 +781,17 @@ class MainActivity : Activity() {
         if (!::liveText.isInitialized || tab != TAB_CHAT) return
         val turn = allTurns().lastOrNull()
         val busy = turn?.str("status") == "inProgress"
-        val answerer = account(turn?.optJSONObject("account")?.str("id") ?: accountId) ?: account()
-        val who = if (busy) listOf(answerer?.str("label") ?: "Agente", turn!!.str("model").takeIf { it.isNotBlank() }?.let { prettyModel(it) }.orEmpty()).filter { it.isNotBlank() }.joinToString(" · ") else modelLabel(account())
+        val recordedAnswerer = turn?.optJSONObject("account")
+        val answerer = recordedAnswerer ?: account(if (busy && !isLocal()) "codex" else accountId)
+        val who = if (busy) listOf(answerer?.str("label")?.ifBlank { null } ?: if (!isLocal()) "Codex" else "Agente", turn!!.str("model").takeIf { it.isNotBlank() }?.let { prettyModel(it) }.orEmpty()).filter { it.isNotBlank() }.joinToString(" · ") else modelLabel(account())
         val status = if (busy) " · trabalhando há ${duration(((System.currentTimeMillis() / 1000.0) - turn!!.optDouble("startedAt")).toLong() * 1000)}" else " · pronta"
         liveText.text = who + status
+        if (::parallelAccountText.isInitialized) {
+            parallelAccountText.text = otherActiveAccounts.joinToString(" · ").let { labels ->
+                if (labels.isBlank()) "" else "$labels em outras conversas"
+            }
+            parallelAccountText.visibility = if (otherActiveAccounts.isEmpty()) View.GONE else View.VISIBLE
+        }
         liveDot.background = android.graphics.drawable.GradientDrawable().apply { shape = android.graphics.drawable.GradientDrawable.OVAL; setColor(if (busy) C.LAV else C.GREEN) }
         stopButton.visibility = if (busy) View.VISIBLE else View.GONE
         settingsChip.text = modelLabel(account())
@@ -764,6 +800,28 @@ class MainActivity : Activity() {
         val transcribing = transcribingThread == threadId
         composerHint.visibility = if (busy || transcribing || voice.recording || voiceHint.isNotEmpty()) View.VISIBLE else View.GONE
         composerHint.text = if (voiceHint.isNotEmpty()) voiceHint else if (voice.recording) "Gravando · toque em Parar e transcrever ao terminar" else if (transcribing) "Transcrevendo o áudio… aguarde" else "Em execução · Enviar coloca na fila; Orientar altera a execução atual"
+    }
+
+    private fun activeThreadLabel(thread: JSONObject): String {
+        val active = thread.optJSONObject("activeAccount")
+        val id = active?.str("id").orEmpty().ifBlank { thread.str("accountId") }.ifBlank { "codex" }
+        return active?.str("label")?.ifBlank { null } ?: account(id)?.str("label")?.ifBlank { null }
+            ?: if (id == "codex") "Codex" else id
+    }
+
+    private fun readOtherActiveAccounts() {
+        if (tab != TAB_CHAT || activeAccountReadPending) return
+        val current = threadId
+        activeAccountReadPending = true
+        request({ api.call("/api/threads").optJSONArray("threads").objects() },
+            onError = { activeAccountReadPending = false }, scoped = false) { threads ->
+            activeAccountReadPending = false
+            if (tab != TAB_CHAT) return@request
+            if (current != threadId) { readOtherActiveAccounts(); return@request }
+            otherActiveAccounts = threads.filter { it.str("id") != current && it.optJSONObject("status")?.str("type") == "active" }
+                .map(::activeThreadLabel).distinct()
+            updateLive()
+        }
     }
 
     private fun readHistory(silent: Boolean = false, before: String = "") {
@@ -1016,8 +1074,10 @@ class MainActivity : Activity() {
         val type = event.optString("type")
         val data = event.optJSONObject("data") ?: return
         if (type == "task-updated" || type == "task-removed") { if (tab == TAB_TASKS) tasksTab(refreshOnly = true); return }
-        if (tab != TAB_CHAT || threadId.isEmpty()) return
         val params = data.optJSONObject("params")
+        if (fresh && (type == "turn-completed" || type == "turn-accepted" ||
+                (type == "codex-event" && data.str("method") == "turn/started"))) readOtherActiveAccounts()
+        if (tab != TAB_CHAT || threadId.isEmpty()) return
         val eventThread = data.optString("threadId").ifBlank { params?.optString("threadId").orEmpty() }
         if (eventThread != threadId) return
         when (type) {
@@ -1635,7 +1695,7 @@ class MainActivity : Activity() {
             }
             attachments.removeAll(sending); if (tab == TAB_CHAT && threadId == sendingThread) drawAttachments()
             val created = it.str("threadId")
-            if (created.isNotBlank() && threadId == sendingThread && created != threadId) { threadId = created; newCwd = ""; saveThread() }
+            if (created.isNotBlank() && threadId == sendingThread && created != threadId) { threadId = created; newCwd = ""; rememberThreadSelection(created); saveThread() }
             if (it.optBoolean("queued") || threadId != sendingThread) clearPendingMessage() else pendingConfirmed = true
             if (it.optBoolean("queued")) ui.toast("Mensagem na fila: entra quando a resposta atual terminar.")
             if (tab == TAB_CHAT && (threadId == sendingThread || threadId == created)) { readHistory(); readQueue() }
@@ -4044,7 +4104,7 @@ class MainActivity : Activity() {
         val texts = ui.column()
         texts.addView(ui.text(title, 13.5f, if (highlight) C.TX else C.TX).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END })
         val updated = t.optDouble("updatedAt", 0.0)
-        val acc = account(t.str("accountId"))?.str("label") ?: t.str("model")
+        val acc = if (active) activeThreadLabel(t) else account(t.str("accountId"))?.str("label") ?: t.str("model")
         val tags = t.optJSONObject("localSummary")?.optJSONArray("tags").strings().joinToString(" ") { "#$it" }
         texts.addView(ui.text(listOf(if (active) "respondendo" else "", if (updated > 0) ago((updated * 1000).toLong()) else "", acc, tags).filter { it.isNotBlank() }.joinToString(" · "), 11f, C.TX3).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END }, ui.lp(top = 1))
         box.addView(texts, ui.lp(0, WRAP, 1f))

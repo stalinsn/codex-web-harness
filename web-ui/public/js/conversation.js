@@ -7,7 +7,7 @@ import { formatDuration } from './format.js';
 import { loadContextUsage, updateThreadHeader } from './inspector.js';
 import { closeSidebar } from './layout.js';
 import { addApproval, renderTurnHistory } from './messages.js';
-import { setChatAccount } from './models.js';
+import { setChatAccount, threadChatAccount } from './models.js';
 import { projectForThread, revealProjectThread, selectProject, updateWorkingDirectory } from './projects.js';
 import { refreshQueue, renderQueue } from './queue.js';
 import { responderFor, setProviderClass } from './responders.js';
@@ -145,8 +145,13 @@ export async function loadThreadHistory(threadId, { background = false } = {}) {
     renderTurnHistory(state.historyTurns, threadId);
     state.renderedHistorySnapshot = snapshot;
   }
-  if (active) state.activeThreadIds.add(threadId);
-  else state.activeThreadIds.delete(threadId);
+  if (active) {
+    state.activeThreadIds.add(threadId);
+    if (execution.turn?.account) state.activeThreadAccounts.set(threadId, execution.turn.account);
+  } else {
+    state.activeThreadIds.delete(threadId);
+    state.activeThreadAccounts.delete(threadId);
+  }
   renderThreads(state.threads, $('#threadSearch').value.trim());
   const activeTurn = execution.turn;
   state.turnStartedAtMs = activeTurn?.startedAt ? Number(activeTurn.startedAt) * 1000 : (active ? state.turnStartedAtMs || Date.now() : null);
@@ -238,7 +243,7 @@ export async function openThread(threadId) {
   state.selectedThreadId = threadId;
   state.loadingThreadId = threadId;
   const summary = state.threads.find((item) => item.id === threadId);
-  setChatAccount(threadId.startsWith('ext-') ? summary?.accountId || state.chatAccountId : 'codex');
+  setChatAccount(threadChatAccount(threadId) || (threadId.startsWith('ext-') ? summary?.accountId || state.chatAccountId : 'codex'));
   state.activeThreadProjectId = projectForThread(summary)?.id || '';
   state.queueItems = [];
   renderQueue();

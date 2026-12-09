@@ -10,7 +10,7 @@ import { rememberError } from './error-history.js';
 import { applyAccountData, refreshUsage, renderContextUsage, renderUsage, updateThreadHeader } from './inspector.js';
 import { setConnection } from './layout.js';
 import { addApproval, getOrCreateStreamMessage, imageFromContent, makeMessage, markDecisionCardsAnswered, placeStreamMessage, renderAssistantMessageContent, scrollConversation, splitAttachmentText } from './messages.js';
-import { getSelectedModel, populateModels, setChatAccount } from './models.js';
+import { getSelectedModel, populateModels } from './models.js';
 import { associateThreadWithSelectedProject, renderConversationContext } from './projects.js';
 import { refreshQueue, renderQueue } from './queue.js';
 import { clearResolvedRateLimitFailure, getEffectiveRateLimitBlock, isRateLimitError, recordRateLimitFailure } from './rate-limit.js';
@@ -57,10 +57,14 @@ function handleCodexNotification(message) {
   }
   if (eventThreadId && message.method === 'turn/started') {
     state.activeThreadIds.add(eventThreadId);
+    if (params.turn?.account) state.activeThreadAccounts.set(eventThreadId, params.turn.account);
     renderThreads(state.threads, $('#threadSearch').value.trim());
   } else if (eventThreadId && message.method === 'thread/status/changed') {
     if (params.status?.type === 'active') state.activeThreadIds.add(eventThreadId);
-    else state.activeThreadIds.delete(eventThreadId);
+    else {
+      state.activeThreadIds.delete(eventThreadId);
+      state.activeThreadAccounts.delete(eventThreadId);
+    }
     renderThreads(state.threads, $('#threadSearch').value.trim());
   }
   if (message.method === 'item/commandExecution/requestApproval' || message.method === 'item/fileChange/requestApproval') {
@@ -218,7 +222,6 @@ export function connectEvents() {
         if (index >= 0) state.threads[index] = { ...state.threads[index], ...thread };
         if (state.selectedThreadId === threadId) {
           state.selectedThread = { ...(state.selectedThread || {}), ...thread };
-          setChatAccount(thread.accountId || 'codex');
           updateThreadHeader(thread);
           updateComposerControls();
         }
@@ -276,6 +279,7 @@ export function connectEvents() {
       rememberCompletedTurn(turnId);
       if (event.data.threadId && !superseded) {
         state.activeThreadIds.delete(event.data.threadId);
+        state.activeThreadAccounts.delete(event.data.threadId);
         renderThreads(state.threads, $('#threadSearch').value.trim());
       }
       if (isSelected) {

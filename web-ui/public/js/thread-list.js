@@ -5,7 +5,7 @@ import { newChat, openThread } from './conversation.js';
 import { $, $$, escapeHtml, installIcons, toast } from './dom.js';
 import { updateThreadHeader } from './inspector.js';
 import { openThreadColorMenu, projectColor, projectForThread, renderProjects, threadBelongsToProject, threadColor, threadDisplayTitle } from './projects.js';
-import { providerClass } from './responders.js';
+import { activeThreadResponder, providerClass } from './responders.js';
 import { state } from './state.js';
 import { canonicalThreadId } from './thread-identity.js';
 
@@ -45,7 +45,7 @@ export function createThreadRow(thread, { nested = false, showUnassigned = false
     button.append(badge);
   }
   if (String(thread.id).startsWith('ext-')) {
-    const account = state.accounts.find((item) => item.id === thread.accountId);
+    const account = (isRunning && activeThreadResponder(thread)) || state.accounts.find((item) => item.id === thread.accountId);
     const badge = document.createElement('span');
     badge.className = `thread-account-tag ${thread.taskId ? 'provider-task' : providerClass(account?.provider)}`;
     badge.textContent = thread.taskId ? 'Contínua' : account?.label || 'Outra conta';
@@ -62,8 +62,10 @@ export function createThreadRow(thread, { nested = false, showUnassigned = false
     const indicator = document.createElement('span');
     indicator.className = 'thread-running-indicator';
     indicator.setAttribute('role', 'status');
-    indicator.setAttribute('aria-label', 'Respondendo');
-    indicator.title = 'Respondendo';
+    const label = activeThreadResponder(thread)?.label;
+    indicator.title = label ? `${label} respondendo` : 'Respondendo';
+    indicator.setAttribute('aria-label', indicator.title);
+    button.title += ` · ${indicator.title}`;
     button.append(indicator);
   }
   button.addEventListener('click', () => openThread(thread.id));
@@ -223,7 +225,17 @@ export async function refreshThreadList(query = $('#threadSearch')?.value.trim()
   if (state.archivedView) params.set('archived', 'true');
   const data = await api(`/api/threads${params.size ? `?${params}` : ''}`);
   if (requestId !== state.threadListRequest) return;
-  renderThreads(data.threads || [], query);
+  const threads = data.threads || [];
+  for (const thread of threads) {
+    if (thread.status?.type === 'active') {
+      state.activeThreadIds.add(thread.id);
+      if (thread.activeAccount) state.activeThreadAccounts.set(thread.id, thread.activeAccount);
+    } else if (thread.status?.type) {
+      state.activeThreadIds.delete(thread.id);
+      state.activeThreadAccounts.delete(thread.id);
+    }
+  }
+  renderThreads(threads, query);
   const ownerId = canonicalThreadId(state.selectedThreadId, state.threads);
   if (ownerId && ownerId !== state.selectedThreadId) await openThread(ownerId);
 }

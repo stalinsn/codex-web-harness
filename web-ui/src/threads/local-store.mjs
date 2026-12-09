@@ -71,7 +71,12 @@ export class LocalThreadStore {
     return [...this.index.values()]
       .filter((thread) => Boolean(thread.archived) === Boolean(archived))
       .filter((thread) => !term || `${thread.name || ''} ${thread.preview || ''}`.toLowerCase().includes(term))
-      .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+      .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+      .map((thread) => {
+        if (thread.status?.type !== 'active') return thread;
+        const account = this.cache.get(thread.id)?.turns.findLast((turn) => turn.status === 'inProgress')?.account;
+        return account ? { ...thread, activeAccount: account } : thread;
+      });
   }
 
   /** Native Codex sessions backing local conversations should not appear twice. */

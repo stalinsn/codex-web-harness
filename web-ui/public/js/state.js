@@ -27,7 +27,7 @@ export const state = {
   streamedMessages: new Map(), activityCards: new Map(), commandGroups: new Map(), reasoningGroups: new Map(), turnIntermediates: new Map(), userMessageIds: new Set(), pendingApprovals: new Map(),
   activeTurnId: null,
   completedTurnIds: new Set(), progressSegments: new Map(), executionRevision: 0, lastExecutionEventAt: Date.now(), lastExecutionActivity: '', lastExecutionThreadId: '',
-  activeThreadIds: new Set(),
+  activeThreadIds: new Set(), activeThreadAccounts: new Map(),
   followLatest: true,
   threadListRequest: 0,
   accounts: [], rotation: null, providers: [], tasks: [], openTaskId: '',

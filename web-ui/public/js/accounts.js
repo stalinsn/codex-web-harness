@@ -5,7 +5,7 @@ import { formatCountdown } from './format.js';
 import { renderInspectorSummary, usageWindows } from './inspector-layout.js';
 import { populateAccountSelect } from './models.js';
 import { renderRateLimitNotice } from './rate-limit.js';
-import { providerClass } from './responders.js';
+import { activeThreadResponder, responderFor, providerClass } from './responders.js';
 import { state } from './state.js';
 import { openWizard } from './wizard.js';
 
@@ -73,17 +73,27 @@ function usageMeter(account) {
 
 export function renderActiveAccount() {
   const name = $('#activeAccountName'); if (!name) return;
-  const busy = state.accounts.find((a) => a.busyWith);
-  const chosen = state.accounts.find((a) => a.id === state.chatAccountId) || state.accounts[0];
-  const account = busy || chosen;
-  const working = Boolean(busy) || state.busy;
-  const label = account?.label || 'Conta';
-  name.textContent = label;
-  $('#activeAccountAvatar').textContent = label.trim().charAt(0).toUpperCase() || '·';
-  $('#activeAccountAvatar').dataset.provider = account?.provider || '';
-  $('#activeAccountState').textContent = working ? 'Trabalhando…' : account ? 'Pronta para a próxima' : 'Sem conta conectada';
-  $('#activeAccountRow').classList.toggle('working', working);
-  $('#activeAccountRow').title = account ? [account.label, account.providerLabel, account.model].filter(Boolean).join(' · ') : '';
+  const busy = new Map(state.accounts.filter((account) => account.busyWith).map((account) => [account.id, account]));
+  for (const thread of state.threads) {
+    if (!state.activeThreadIds.has(thread.id) && thread.status?.type !== 'active') continue;
+    const account = activeThreadResponder(thread);
+    if (account) busy.set(account.id, account);
+  }
+  for (const account of state.activeThreadAccounts.values()) busy.set(account.id, account);
+  if (state.busy) {
+    const responder = state.activeThreadAccounts.get(state.selectedThreadId) || responderFor(state.activeTurnId);
+    if (responder.id) busy.set(responder.id, responder);
+  }
+  const accounts = [...busy.values()];
+  const chosen = state.accounts.find((account) => account.id === state.chatAccountId) || state.accounts[0];
+  const primary = accounts[0] || chosen;
+  const label = primary?.label || 'Conta';
+  name.textContent = accounts.length > 1 ? accounts.map((account) => account.label).join(' · ') : label;
+  $('#activeAccountAvatar').textContent = accounts.length > 1 ? String(accounts.length) : label.trim().charAt(0).toUpperCase() || '·';
+  $('#activeAccountAvatar').dataset.provider = accounts.length > 1 ? '' : primary?.provider || '';
+  $('#activeAccountState').textContent = accounts.length > 1 ? 'Trabalhando em paralelo…' : accounts.length ? 'Trabalhando…' : chosen ? 'Pronta para a próxima' : 'Sem conta conectada';
+  $('#activeAccountRow').classList.toggle('working', accounts.length > 0);
+  $('#activeAccountRow').title = name.textContent;
 }
 
 export function renderAccounts() {
