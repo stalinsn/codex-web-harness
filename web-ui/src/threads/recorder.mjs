@@ -68,7 +68,10 @@ export class TurnRecorder {
   async start({ text, content = null, account = null, queuedAt = 0 }) {
     this.turnId = `turn-${randomUUID()}`;
     // Who answers this turn (the client colours and labels the reply by provider).
-    const who = account ? { id: account.id, label: account.label, provider: account.provider } : null;
+    const who = account ? {
+      id: account.id, label: account.label, provider: account.provider,
+      model: account.model || '', effortDisplay: account.effortDisplay || '',
+    } : null;
     const user = { type: 'userMessage', id: `${this.turnId}-user`, content: content || [{ type: 'text', text }] };
     const startedAt = nowSeconds();
     await this.store.update(this.threadId, (record) => {
@@ -105,8 +108,12 @@ export class TurnRecorder {
     this.model = value;
     await this.store.update(this.threadId, (record) => {
       const turn = record.turns.find((item) => item.id === this.turnId);
-      if (turn) turn.model = value;
+      if (turn) {
+        turn.model = value;
+        if (turn.account) turn.account.model = value;
+      }
     });
+    this.#notify('turn/model/updated', { turnId: this.turnId, model: value });
   }
 
   async handle(event) {

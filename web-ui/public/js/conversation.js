@@ -24,7 +24,8 @@ function updateRunningClock() {
   const elapsedLabel = elapsed > 0 ? `${who.label} trabalhando há ${formatDuration(elapsed)}` : `${who.label} está trabalhando…`;
   const activity = state.lastExecutionActivity ? ` · etapa: ${state.lastExecutionActivity}` : '';
   const quietLabel = quietFor >= 60_000 ? ` · sem atualização há ${formatDuration(quietFor)}` : '';
-  $('#runningText').textContent = `${elapsedLabel}${activity}${quietLabel}`;
+  const configuration = who.effortDisplay ? ` · ${who.model || 'Modelo padrão do provedor'} · Esforço ${who.effortDisplay}` : '';
+  $('#runningText').textContent = `${elapsedLabel}${configuration}${activity}${quietLabel}`;
   $('#runningIndicator').title = `Último evento recebido ${quietFor < 1000 ? 'agora' : `há ${formatDuration(quietFor)}`}`;
   for (const group of state.turnIntermediates.values()) {
     if (group.turnId === (state.activeTurnId || 'active') && group.durationMs == null) updateTurnIntermediateTitle(group);

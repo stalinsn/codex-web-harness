@@ -178,19 +178,22 @@ test('uma conversa continua no Codex quando Claude atinge limite', async () => {
   const store = await new LocalThreadStore({ dir: await mkdtemp(join(tmpdir(), 'harness-rotate-')) }).load();
   const claude = { id: 'claude-handoff-test', label: 'Claude', provider: 'test-provider', enabled: true };
   const codex = { id: 'codex', label: 'Codex', provider: 'codex', primary: true, enabled: true };
-  const server = { ready: true, models: [], refreshAccountData: async () => {}, defaultModelId: () => '' };
+  const server = { ready: true, models: [{ id: 'codex-teste', defaultReasoningEffort: 'medium' }], refreshAccountData: async () => {}, defaultModelId: () => 'codex-teste' };
   const seen = [];
   const accounts = {
     registry: { get: (id) => [claude, codex].find((a) => a.id === id), rotation: { order: [claude.id, codex.id], autoContinue: true } },
     availability: () => ({ ok: true }), codexServerFor: () => server,
     pick: (order, { exclude }) => order.map((id) => [claude, codex].find((a) => a.id === id)).find((a) => a && !exclude.includes(a.id)),
-    runSegment: async (account) => { seen.push(account.id); return account.id === claude.id ? { status: 'rate-limited', text: '', error: 'limit', sessionId: '' } : { status: 'completed', text: 'continuado', sessionId: '' }; },
+    runSegment: async (account) => { seen.push([account.id, account.model, account.effort]); return account.id === claude.id ? { status: 'rate-limited', text: '', error: 'limit', sessionId: '' } : { status: 'completed', text: 'continuado', sessionId: '' }; },
   };
   const chat = new ProviderChat({ store, accounts, emit() {} });
   const { thread } = await store.create({ cwd: '/tmp', accountId: claude.id, provider: claude.provider });
   await chat.send({ threadId: thread.id, text: 'Faça a tarefa' });
   for (let i = 0; i < 200 && seen.length < 2; i++) await new Promise((resolve) => setTimeout(resolve, 10));
-  assert.deepEqual(seen, [claude.id, codex.id]);
+  assert.equal(seen[0][0], claude.id);
+  assert.deepEqual(seen[1], [codex.id, 'codex-teste', 'medium']);
+  const record = await store.get(thread.id);
+  assert.match(record.turns[1].items[0].content[0].text, /Modelo codex-teste · Esforço Médio/);
 });
 
 test('mensagem nova usa próxima conta quando a selecionada está acima do limite', async () => {
@@ -219,7 +222,7 @@ test('somente uma passagem proativa confirmada continua automaticamente', async 
   const { PROACTIVE_HANDOFF_MARKER } = await import('../src/accounts/service.mjs');
   const store = await new LocalThreadStore({ dir: await mkdtemp(join(tmpdir(), 'harness-proactive-')) }).load();
   const first = { id: 'first-proactive', label: 'Claude', provider: 'test-provider', enabled: true };
-  const next = { id: 'next-proactive', label: 'Codex', provider: 'test-provider', enabled: true };
+  const next = { id: 'next-proactive', label: 'Codex', provider: 'test-provider', model: 'modelo-de-teste', effort: 'high', enabled: true };
   const seen = [];
   const accounts = {
     registry: { get: (id) => [first, next].find((a) => a.id === id), rotation: { order: [first.id, next.id], autoContinue: true } },
@@ -240,6 +243,10 @@ test('somente uma passagem proativa confirmada continua automaticamente', async 
   for (let i = 0; i < 200 && seen.length < 2; i++) await new Promise((resolve) => setTimeout(resolve, 10));
   assert.deepEqual(seen, [first.id, next.id]);
   const record = await store.get(thread.id);
+  const handoffTurn = record.turns[1];
+  assert.match(handoffTurn.items[0].content[0].text, /Continuando em Codex · Modelo modelo-de-teste · Esforço Alto/);
+  assert.equal(handoffTurn.account.model, 'modelo-de-teste');
+  assert.equal(handoffTurn.account.effortDisplay, 'Alto');
   assert.ok(!JSON.stringify(record.turns[0].items).includes(PROACTIVE_HANDOFF_MARKER));
 });
 

@@ -13,6 +13,7 @@ import { ACCESS_MODES } from '../codex/access-mode.mjs';
 import { config } from '../config.mjs';
 import { httpError } from '../http/respond.mjs';
 import { getAccountModelCatalog } from '../accounts/model-catalog.mjs';
+import { effortLabel } from '../../public/js/format.js';
 import { TurnRecorder } from './recorder.mjs';
 
 const TRANSCRIPT_TURNS = 8;
@@ -194,8 +195,8 @@ export class ProviderChat {
     return record;
   }
 
-  async #withChatSelection(account, selection = {}) {
-    const model = typeof selection.model === 'string' ? selection.model.trim().slice(0, 100) : account.model;
+  async #withChatSelection(account, selection = {}, { rotation = false } = {}) {
+    let model = typeof selection.model === 'string' ? selection.model.trim().slice(0, 100) : account.model;
     let effort = typeof selection.effort === 'string' ? selection.effort.trim().slice(0, 30) : account.effort;
     const catalog = await getAccountModelCatalog(account, this.accounts);
     const selectedModel = model
@@ -212,7 +213,14 @@ export class ProviderChat {
         throw httpError(`A CLI não confirmou esforço compatível para “${selectedModel.label || selectedModel.id}”. Deixe o esforço no padrão do provedor.`, 400);
       } else if (selectedModel.defaultEffort !== effort) throw httpError(`A CLI só confirmou o esforço padrão “${selectedModel.defaultEffort}” para “${selectedModel.label || selectedModel.id}”.`, 400);
     }
-    return { ...account, model, effort, modelToolSupport: selectedModel?.toolSupport || 'unknown' };
+    if (rotation && account.provider === 'codex' && selectedModel) {
+      model ||= selectedModel.id;
+      effort ||= selectedModel.defaultEffort;
+    }
+    const effortDisplay = selectedModel?.effortEncoded || (account.provider === 'antigravity' && ANTIGRAVITY_ENCODED_EFFORT.test(model || ''))
+      ? 'Incluído no modelo'
+      : effort ? effortLabel(effort) : 'Padrão do provedor';
+    return { ...account, model, effort, effortDisplay, modelToolSupport: selectedModel?.toolSupport || 'unknown' };
   }
 
   // Automatic rotation applies only to quota/cooldown, not disabled, busy or logged-out accounts.
@@ -221,7 +229,7 @@ export class ProviderChat {
     if (availability.ok) return { account: await this.#withChatSelection(account, selection), switchedFrom: '' };
     if (availability.usageLimited && this.accounts.registry.rotation.autoContinue) {
       const next = this.accounts.pick(rotationAfter(this.accounts.registry.rotation.order, account.id), { exclude: [account.id] });
-      if (next) return { account: await this.#withChatSelection(next), switchedFrom: account.label };
+      if (next) return { account: await this.#withChatSelection(next, {}, { rotation: true }), switchedFrom: account.label };
     }
     throw httpError(`${account.label}: ${availability.reason.toLowerCase()}. Escolha outra conta para continuar.`, 409);
   }
@@ -517,7 +525,7 @@ export class ProviderChat {
       if ((outcome.status === 'rate-limited' || proactive) && this.accounts.registry.rotation.autoContinue) {
         next = this.accounts.pick(rotationAfter(this.accounts.registry.rotation.order, account.id), { exclude: [account.id] });
         if (next) {
-          next = await this.#withChatSelection(next);
+          next = await this.#withChatSelection(next, {}, { rotation: true });
           fresh = await this.store.get(threadId);
         } else if (proactive) {
           this.emit('codex-event', { method: 'error', params: { threadId, error: { message: 'A conta parou para transferência, mas nenhuma outra conta está disponível. Continue manualmente quando houver uma conta livre.' }, willRetry: false } });
@@ -531,7 +539,8 @@ export class ProviderChat {
     }
     if (next && fresh) {
       // No await between releasing the thread and claiming it again.
-      const label = proactive ? `↪ Uso em ${Math.round(execution.proactivePercent)}% em ${account.label}. Continuando em ${next.label}.` : `↪ Limite atingido em ${account.label}. Continuando em ${next.label}.`;
+      const reason = proactive ? `Uso em ${Math.round(execution.proactivePercent)}% em ${account.label}` : `Limite atingido em ${account.label}`;
+      const label = `↪ ${reason}. Continuando em ${next.label} · Modelo ${next.model || 'padrão do provedor'} · Esforço ${next.effortDisplay}.`;
       await this.#startTurn(fresh, next, { text: 'Continue de onde a resposta anterior parou, sem refazer o que já foi feito.', handoff: !proactive, label, accessMode: next.primary ? (ACCESS_MODES.has(fresh.thread.accessMode) ? fresh.thread.accessMode : 'manual') : '' }).catch((error) => {
         this.emit('codex-event', { method: 'error', params: { threadId, error: { message: `Não consegui iniciar a continuação em ${next.label}: ${error.message}` }, willRetry: false } });
         return this.#drainQueue(threadId);

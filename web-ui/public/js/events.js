@@ -6,6 +6,7 @@ import { PREFIX } from './config.js';
 import { loadThreadHistory, rememberCompletedTurn, setBusy, syncExecutionState, turnStatus } from './conversation.js';
 import { maybeDrainDeferredQueue } from './deferred-queue.js';
 import { $, onNextFrame, randomKey, toast } from './dom.js';
+import { effortLabel } from './format.js';
 import { rememberError } from './error-history.js';
 import { applyAccountData, refreshUsage, renderContextUsage, renderUsage, updateThreadHeader } from './inspector.js';
 import { setConnection } from './layout.js';
@@ -15,7 +16,7 @@ import { associateThreadWithSelectedProject, renderConversationContext } from '.
 import { refreshQueue, renderQueue } from './queue.js';
 import { clearResolvedRateLimitFailure, getEffectiveRateLimitBlock, isRateLimitError, recordRateLimitFailure } from './rate-limit.js';
 import { playCompletionSound } from './sound.js';
-import { rememberTurnAccount } from './responders.js';
+import { CODEX, rememberTurnAccount } from './responders.js';
 import { state } from './state.js';
 import { onTaskEvent, onTaskRemoved, onTaskUpdated, refreshTasks } from './tasks.js';
 import { refreshThreadList, renderThreads } from './thread-list.js';
@@ -105,6 +106,11 @@ function handleCodexNotification(message) {
     state.turnStartedAtMs = params.turn?.startedAt ? Number(params.turn.startedAt) * 1000 : Date.now();
     state.activeTurnId = params.turn?.id || null;
     setBusy(true);
+    return;
+  }
+  if (message.method === 'turn/model/updated') {
+    const account = state.turnAccounts.get(params.turnId);
+    if (account) state.turnAccounts.set(params.turnId, { ...account, model: params.model });
     return;
   }
   if (message.method === 'item/reasoning/summaryPartAdded') return;
@@ -251,6 +257,9 @@ export function connectEvents() {
     else if (event.type === 'turn-accepted') {
       if (event.data.turnId && state.completedTurnIds.has(event.data.turnId)) return;
       state.activeThreadIds.add(event.data.threadId);
+      if (event.data.turnId && event.data.effort && !state.turnAccounts.has(event.data.turnId)) {
+        rememberTurnAccount({ id: event.data.turnId, account: { ...CODEX, model: event.data.model, effortDisplay: effortLabel(event.data.effort) } });
+      }
       const isNew = !state.selectedThreadId && state.sending;
       if (!isNew && state.selectedThreadId !== event.data.threadId) return;
       state.executionRevision += 1; state.lastExecutionEventAt = Date.now();
