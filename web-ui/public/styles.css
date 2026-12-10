@@ -2477,6 +2477,9 @@ body.resizing-panes.row { cursor: row-resize; }
 .pv-swap .pt-ico { font-size: 12px; }
 .wb-btn[aria-pressed="true"] { color: var(--vivid); background: rgba(180,107,255,.18); }
 .wb-btn[hidden] { display: none; }
+.wb-zoom { display: inline-flex; flex: none; align-items: center; }
+.wb-zoom[hidden] { display: none; }
+.wb-zoom-label { width: auto; min-width: 40px; padding: 0 4px; font-size: 11px; }
 .project-pc { display: flex; align-items: center; gap: 8px; margin: 2px 0 10px; }
 .project-pc-path { min-width: 0; flex: 1; overflow: hidden; color: #9e9ba6; font-size: 11.5px; text-overflow: ellipsis; white-space: nowrap; }
 .project-pc-mark { margin-left: 5px; font-style: normal; font-size: 11px; opacity: .8; }

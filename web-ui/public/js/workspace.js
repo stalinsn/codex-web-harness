@@ -385,6 +385,8 @@ function renderBrowserState(state) {
   $('#wbSplit').setAttribute('aria-pressed', String(Boolean(state?.split)));
   $('#wbSplit').title = !state?.split ? 'Dividir o navegador: duas páginas lado a lado' : state.split.dir === 'cols' ? 'Passar para uma em cima da outra' : 'Voltar a uma página só';
   $('#wbSwap').hidden = !state?.split;
+  $('#wbZoom').hidden = !(state && 'zoom' in state); // older desktop apps do not report the zoom
+  $('#wbZoomLabel').textContent = `${state?.zoom ?? 100}%`;
   const agent = state?.agent;
   $('#wbAgent').hidden = !agent && !state?.hold;
   $('#wbAgent').classList.toggle('hold', Boolean(state?.hold));
