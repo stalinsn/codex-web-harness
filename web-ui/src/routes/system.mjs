@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { config, limits } from '../config.mjs';
 import { getVpsHealth } from '../health/index.mjs';
 import { json, readBody } from '../http/respond.mjs';
-import { getProjects } from '../projects.mjs';
+import { getProjectGroups, getProjects } from '../projects.mjs';
 import { mergeThreads } from './threads.mjs';
 import { subagentThreadIds } from '../threads/codex-sessions.mjs';
 import { addVoiceChunk, cancelTranscription, closeVoiceSession, createVoiceSession, finishVoiceSession, getTranscription, getVoiceSession, startTranscription, voiceEngines, voiceStatus, warmVoice } from '../voice/transcription.mjs';
@@ -44,6 +44,7 @@ export function registerSystemRoutes(router, { codex, localThreads }) {
       models: codex.models,
       threads: mergeThreads(threads.data || [], localThreads.list(), localThreads.internalCodexThreadIds(), hiddenSubagents),
       projects: await getProjects(),
+      projectGroups: await getProjectGroups(),
       account: codex.account,
       rateLimits: codex.rateLimits,
       usage: codex.usage,

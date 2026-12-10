@@ -21,6 +21,7 @@ import { LocalThreadStore } from './src/threads/local-store.mjs';
 import { ProviderChat } from './src/threads/provider-chat.mjs';
 import { LocalTools } from './src/local/tools.mjs';
 import { SkillsLibrary } from './src/local/skills.mjs';
+import { DeviceHub } from './src/devices/hub.mjs';
 import { setVoicePolisher } from './src/voice/transcription.mjs';
 
 const ACCOUNT_POLL_MS = 5 * 60 * 1000;
@@ -79,7 +80,8 @@ localTools.search.threadLister = async () => {
 // Background index of existing conversations: shortly after start, then a few times a day.
 setTimeout(() => localTools.search.backfill().catch(() => {}), 3 * 60_000).unref();
 setInterval(() => localTools.search.backfill().catch(() => {}), 6 * 3600_000).unref();
-const server = createServer(createRequestHandler({ auth, codex, events, assets, accounts, orchestrator, logins, terminal, localThreads, providerChat, integrations, localTools }));
+const devices = await new DeviceHub({ auth, emit }).load();
+const server = createServer(createRequestHandler({ auth, codex, events, assets, accounts, orchestrator, logins, terminal, localThreads, providerChat, integrations, localTools, devices }));
 
 await Promise.all([auth.initialize(), assets.load(), integrationSessions.load()]);
 

@@ -1,6 +1,7 @@
 // /api/local-tools: the local tools center (status, settings, summaries) and the
 // token-protected bridge used by the MCP server that Claude/Codex call.
 import { timingSafeEqual } from 'node:crypto';
+import { networkInterfaces } from 'node:os';
 import { fail, json, readBody } from '../http/respond.mjs';
 import { voiceStatus } from '../voice/transcription.mjs';
 
@@ -66,13 +67,26 @@ function tokenMatches(expected, given) {
   return a.length > 0 && a.length === b.length && timingSafeEqual(a, b);
 }
 
+function hostAddresses() {
+  return new Set(Object.values(networkInterfaces()).flat().filter(Boolean).map((a) => a.address.replace(/^::ffff:/u, '')));
+}
+
+/** Same machine (loopback or the server's own address, never through the proxy) and the bridge token. */
+export function bridgeAllowed(localTools, req) {
+  const remote = String(req.socket?.remoteAddress || '').replace(/^::ffff:/u, '');
+  const local = String(req.socket?.localAddress || '').replace(/^::ffff:/u, '');
+  // A process on this host reaching the listen address may leave from another of the host's own
+  // addresses (e.g. the primary IP), so any local interface address counts as "this machine".
+  if ((!['127.0.0.1', '::1'].includes(remote) && remote !== local && !hostAddresses().has(remote)) || req.headers['x-forwarded-for'] || req.headers['x-real-ip'] || req.headers['cf-connecting-ip']) return { status: 403, message: 'Acesso restrito ao próprio servidor.' };
+  if (!tokenMatches(localTools.token, String(req.headers.authorization || '').replace(/^Bearer\s+/iu, ''))) return { status: 401, message: 'Token inválido.' };
+  return null;
+}
+
 /** Loopback-only, bearer-token bridge for the MCP server process (no browser session). */
 export async function handleLocalBridge(localTools, req, res, pathName) {
   // Same machine only: loopback, or a connection from the server's own listen address (no proxy).
-  const remote = String(req.socket?.remoteAddress || '').replace(/^::ffff:/u, '');
-  const local = String(req.socket?.localAddress || '').replace(/^::ffff:/u, '');
-  if ((!['127.0.0.1', '::1'].includes(remote) && remote !== local) || req.headers['x-forwarded-for'] || req.headers['x-real-ip'] || req.headers['cf-connecting-ip']) return fail(res, 403, 'Acesso restrito ao próprio servidor.');
-  if (!tokenMatches(localTools.token, String(req.headers.authorization || '').replace(/^Bearer\s+/iu, ''))) return fail(res, 401, 'Token inválido.');
+  const denied = bridgeAllowed(localTools, req);
+  if (denied) return fail(res, denied.status, denied.message);
   if (!localTools.enabled('mcp')) return fail(res, 409, 'As ferramentas locais estão desligadas para os agentes na central.');
   try {
     if (req.method === 'GET' && pathName === `${LOCAL_BRIDGE_PREFIX}status`) {

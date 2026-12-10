@@ -19,6 +19,7 @@ import { rememberTurnAccount } from './responders.js';
 import { state } from './state.js';
 import { onTaskEvent, onTaskRemoved, onTaskUpdated, refreshTasks } from './tasks.js';
 import { refreshThreadList, renderThreads } from './thread-list.js';
+import { onDevicesEvent } from './devices.js';
 import { handleServerTerminalEvent, reconnectServerTerminal } from './server-terminal.js';
 import { onLoginOutput, onLoginState } from './wizard.js';
 
@@ -209,6 +210,7 @@ export function connectEvents() {
       applyAccountData(event.data);
     }
     else if (event.type === 'accounts-changed') refreshAccountsSoon();
+    else if (event.type === 'devices-changed') onDevicesEvent(event);
     else if (event.type === 'login-output') onLoginOutput(event.data);
     else if (event.type === 'login-state') onLoginState(event.data);
     else if (event.type === 'terminal-output' || event.type === 'terminal-state') handleServerTerminalEvent(event);

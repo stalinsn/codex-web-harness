@@ -15,7 +15,7 @@ function loadThreadColors() {
 }
 
 export const state = {
-  models: [], threads: [], projects: [], selectedProjectId: localStorage.getItem('codex-project') || '', selectedThreadId: null, selectedThread: null,
+  models: [], threads: [], projects: [], projectGroups: [], selectedProjectId: localStorage.getItem('codex-project') || '', selectedThreadId: null, selectedThread: null,
   expandedProjectId: localStorage.getItem('codex-expanded-project') || '', projectColors: loadProjectColors(), threadColors: loadThreadColors(), unassignedExpanded: localStorage.getItem('codex-unassigned-expanded') !== 'false', agentThreads: new Map(),
   cwd: localStorage.getItem('codex-cwd') || '', defaultCwd: '', projectsRoot: '', activeThreadProjectId: '', archivedView: false, loadingThreadId: null,
   historyThreadId: '', historyTurns: [], renderedHistorySnapshot: '', historyNextCursor: null, historyLoadedOlder: false, historyLoadingOlder: false,

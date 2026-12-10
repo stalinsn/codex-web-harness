@@ -9,7 +9,8 @@ import readline from 'node:readline';
 const CODEX_HOME = process.env.CODEX_HOME || join(homedir(), '.codex');
 // The Harness writes its listen address next to the token (it may not be 127.0.0.1).
 const endpoint = () => { try { return readFileSync(join(CODEX_HOME, 'harness-local.endpoint'), 'utf8').trim(); } catch { return `127.0.0.1:${process.env.CODEX_UI_PORT || 7682}`; } };
-const BASE_PATH = '/api/local-bridge';
+// The Harness serves everything under its public prefix, the bridge included.
+const BASE_PATH = `${process.env.CODEX_UI_PREFIX || '/codex-agent'}/api/local-bridge`;
 const token = () => readFileSync(join(CODEX_HOME, 'harness-local.token'), 'utf8').trim();
 
 const MODE_HINT = 'Ferramenta local do Harness: roda na VPS do usuário, é gratuita e não gasta créditos de IA, mas tem qualidade inferior à sua.';
@@ -69,6 +70,39 @@ const TOOLS = [
   },
 ];
 
+
+const PC_HINT = 'Controle do computador do usuário (Harness Desktop, Windows). Só funciona quando ele ligou as duas chaves de controle (web e desktop); se falhar por isso, explique e peça para ligar. Tudo fica registrado na auditoria. Parâmetro opcional computador: nome do PC (padrão: o primeiro controlável).';
+const PC = { computador: { type: 'string', description: 'Nome do computador pareado (opcional).' } };
+const PC_TOOLS = [
+  { name: 'pc_status', description: `${PC_HINT} Lista os computadores pareados, se estão online e o estado das chaves. Consulte antes de usar as outras ferramentas pc_*.`, inputSchema: { type: 'object', properties: {} }, annotations: { title: 'Status dos computadores', readOnlyHint: true, destructiveHint: false, openWorldHint: false } },
+  { name: 'pc_shell', description: `${PC_HINT} Executa um comando no computador e devolve a saída. shell: powershell, cmd, bash (Git Bash) ou wsl (shell padrão da distro, ex.: zsh); bash e wsl carregam o perfil do usuário (.bashrc/.zshrc, aliases, ssh-agent, git), então use-os quando ele pedir os aliases ou o ssh dele. Sem shell, usa o padrão escolhido no app. shell=listar mostra os shells disponíveis. distro escolhe a distro do WSL. Para comandos longos aumente timeout_s (máx. 220).`, inputSchema: { type: 'object', properties: { ...PC, comando: { type: 'string' }, shell: { type: 'string', enum: ['powershell', 'cmd', 'bash', 'wsl', 'listar'] }, distro: { type: 'string', description: 'Distro do WSL (opcional).' }, pasta: { type: 'string', description: 'Pasta de trabalho (padrão: pasta do usuário).' }, timeout_s: { type: 'integer' } }, required: ['comando'] } },
+  { name: 'pc_arquivo', description: `${PC_HINT} Arquivos no computador: acao ler (texto, até 2 MB), escrever (cria/substitui; acrescentar=true adiciona ao fim), listar (pasta), info, apagar (vai para a Lixeira).`, inputSchema: { type: 'object', properties: { ...PC, acao: { type: 'string', enum: ['ler', 'escrever', 'listar', 'info', 'apagar'] }, caminho: { type: 'string' }, conteudo: { type: 'string' }, acrescentar: { type: 'boolean' } }, required: ['acao', 'caminho'] } },
+  { name: 'pc_tela', description: `${PC_HINT} Captura a tela (screenshot) do computador. Devolve a imagem e a escala para converter as coordenadas da imagem em coordenadas reais de pc_mouse.`, inputSchema: { type: 'object', properties: { ...PC, monitor: { type: 'integer', description: 'Índice do monitor (padrão 0 = principal).' } } } },
+  { name: 'pc_mouse', description: `${PC_HINT} Mouse: acao mover, clicar, duplo, direito ou rolar, nas coordenadas x,y REAIS da tela (use a escala devolvida por pc_tela). rolar usa quantidade (positivo = para cima).`, inputSchema: { type: 'object', properties: { ...PC, acao: { type: 'string', enum: ['mover', 'clicar', 'duplo', 'direito', 'rolar'] }, x: { type: 'integer' }, y: { type: 'integer' }, quantidade: { type: 'integer' } }, required: ['acao'] } },
+  { name: 'pc_teclado', description: `${PC_HINT} Teclado: texto digita o texto na janela em foco; teclas envia atalhos no formato SendKeys do Windows (ex.: "^c" Ctrl+C, "%{F4}" Alt+F4, "{ENTER}", "^{ESC}").`, inputSchema: { type: 'object', properties: { ...PC, texto: { type: 'string' }, teclas: { type: 'string' } } } },
+  { name: 'pc_abrir', description: `${PC_HINT} Abre um arquivo, pasta, programa ou URL no computador com o aplicativo padrão do Windows.`, inputSchema: { type: 'object', properties: { ...PC, alvo: { type: 'string' } }, required: ['alvo'] } },
+  { name: 'pc_janelas', description: `${PC_HINT} Lista as janelas abertas (título, processo) ou traz uma para frente (acao focar com titulo parcial).`, inputSchema: { type: 'object', properties: { ...PC, acao: { type: 'string', enum: ['listar', 'focar'] }, titulo: { type: 'string' } } } },
+  { name: 'pc_navegador', description: `${PC_HINT} Navegador integrado do Harness Desktop (perfil próprio e persistente; o usuário vê e pode assumir). Ações: abrir (url, em nova aba se nova_aba=true), ler (texto da página e elementos interativos numerados), clicar (indice ou seletor CSS), digitar (texto em indice/seletor; enviar=true aperta Enter), screenshot, js (executa codigo e devolve o resultado), abas (lista), aba (troca para aba), voltar, recarregar, fechar_aba, favoritos (favoritos do Chrome/Edge do usuário, para achar os sites dele). O navegador aparece na aba Navegador do Harness enquanto você age; se o usuário clicar em Assumir, espere ele devolver. Prefira ler a screenshot.`, inputSchema: { type: 'object', properties: { ...PC, acao: { type: 'string', enum: ['abrir', 'ler', 'clicar', 'digitar', 'screenshot', 'js', 'abas', 'aba', 'voltar', 'recarregar', 'fechar_aba', 'favoritos'] }, url: { type: 'string' }, nova_aba: { type: 'boolean' }, indice: { type: 'integer' }, seletor: { type: 'string' }, texto: { type: 'string' }, enviar: { type: 'boolean' }, codigo: { type: 'string' }, aba: { type: 'integer' } }, required: ['acao'] } },
+];
+TOOLS.push(...PC_TOOLS);
+
+async function callPcTool(name, args) {
+  if (name === 'pc_status') {
+    const { devices } = await bridge('pc/status');
+    if (!devices.length) return 'Nenhum computador pareado. O usuário precisa instalar o Harness Desktop e parear em Computadores, no Web Harness.';
+    const label = { offline: 'offline', off: 'chaves desligadas', 'waiting-web': 'falta ligar no Web Harness', 'waiting-desktop': 'falta ligar no app desktop', ready: 'controlável', busy: 'controlável (em uso)' };
+    return devices.map((d) => `- ${d.name} (${d.platform || 'desktop'}${d.version ? `, app ${d.version}` : ''}): ${label[d.state] || d.state}`).join('\n');
+  }
+  const { computador, timeout_s: timeoutS, ...rest } = args;
+  const timeoutMs = name === 'pc_shell' ? Math.min(Math.max(Number(timeoutS) || 120, 5), 220) * 1000 : 120_000;
+  const result = await bridge('pc/invoke', { tool: name, args: rest, device: computador || '', timeoutMs });
+  const content = [];
+  if (result.text) content.push({ type: 'text', text: String(result.text) });
+  for (const image of result.images || []) content.push({ type: 'image', data: image.data, mimeType: image.mimeType || 'image/png' });
+  if (!content.length) content.push({ type: 'text', text: 'Feito.' });
+  return content;
+}
+
 async function bridge(path, body) {
   const response = await fetch(`http://${endpoint()}${BASE_PATH}/${path}`, {
     method: body ? 'POST' : 'GET',
@@ -81,6 +115,7 @@ async function bridge(path, body) {
 }
 
 async function callTool(name, args = {}) {
+  if (name.startsWith('pc_')) return callPcTool(name, args);
   if (name === 'assistente_local') {
     const { text } = await bridge('ask', { prompt: String(args.pedido || ''), system: String(args.instrucoes || ''), maxTokens: args.max_tokens, task: 'pedido do agente' });
     return `${text}\n\n(gerado pelo assistente local do Harness)`;
@@ -131,10 +166,10 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
     if (method === 'tools/list') return send({ jsonrpc: '2.0', id, result: { tools: TOOLS } });
     if (method === 'tools/call') {
       try {
-        const text = await callTool(params?.name, params?.arguments || {});
-        return send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text }] } });
+        const output = await callTool(params?.name, params?.arguments || {});
+        return send({ jsonrpc: '2.0', id, result: { content: Array.isArray(output) ? output : [{ type: 'text', text: output }] } });
       } catch (error) {
-        return send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: `Falha na ferramenta local: ${error.message}` }], isError: true } });
+        return send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: `${String(params?.name || '').startsWith('pc_') ? 'Falha no computador' : 'Falha na ferramenta local'}: ${error.message}` }], isError: true } });
       }
     }
     return send({ jsonrpc: '2.0', id, error: { code: -32601, message: `Método não suportado: ${method}` } });

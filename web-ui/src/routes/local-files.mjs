@@ -1,7 +1,7 @@
 // Authenticated read-only access to files in the user's projects.
-import { readFile, realpath, stat } from 'node:fs/promises';
+import { readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { basename, extname, sep } from 'node:path';
-import { fail } from '../http/respond.mjs';
+import { fail, json } from '../http/respond.mjs';
 import { getProjects, projectsRoot } from '../projects.mjs';
 
 const MAX_FILE_BYTES = 8 * 1024 * 1024;
@@ -34,7 +34,34 @@ export function previewKind(path) {
   return null;
 }
 
+async function allowedRoots() {
+  const roots = [await projectsRoot(), ...(await getProjects()).map((project) => project.cwd)];
+  return [...new Set((await Promise.all(roots.map((root) => realpath(root).catch(() => '')))).filter(Boolean))];
+}
+
 export function registerLocalFileRoutes(router) {
+  // Directory listing for the Files tab of the workspace panel (same roots as the file links).
+  router.get('/api/local-dir', async ({ res, url }) => {
+    const roots = await allowedRoots();
+    const requested = url.searchParams.get('path') || '';
+    if (!requested) return json(res, 200, { path: '', roots, entries: roots.map((root) => ({ name: root, path: root, dir: true })) });
+    if (!requested.startsWith('/') || requested.includes('\0')) return fail(res, 400, 'Caminho inválido.');
+    let canonical;
+    try { canonical = await realpath(requested); } catch { return fail(res, 404, 'Pasta não encontrada.'); }
+    if (!roots.some((root) => inDirectory(canonical, root))) return fail(res, 403, 'Fora das pastas de projetos autorizadas.');
+    let items;
+    try { items = await readdir(canonical, { withFileTypes: true }); } catch { return fail(res, 404, 'A pasta não pôde ser lida.'); }
+    const hidden = new Set(['node_modules', '.git', '.next', 'dist', 'build', '.gradle']);
+    const entries = await Promise.all(items.filter((d) => !hidden.has(d.name)).slice(0, 500).map(async (d) => {
+      const path = `${canonical}/${d.name}`;
+      const info = await stat(path).catch(() => null);
+      return { name: d.name, path, dir: Boolean(info?.isDirectory()), size: info?.size || 0, mtime: info?.mtimeMs || 0 };
+    }));
+    entries.sort((a, b) => (b.dir - a.dir) || a.name.localeCompare(b.name, 'pt-BR'));
+    const parent = roots.includes(canonical) ? '' : canonical.replace(/\/[^/]+$/, '') || '/';
+    return json(res, 200, { path: canonical, parent, roots, entries });
+  });
+
   router.get('/api/local-files', async ({ res, url }) => {
     const requested = url.searchParams.get('path') || '';
     if (!requested.startsWith('/') || requested.includes('\0')) return fail(res, 400, 'O link não contém um caminho de arquivo válido.');

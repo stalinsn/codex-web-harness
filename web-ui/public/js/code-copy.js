@@ -25,8 +25,39 @@ async function copyText(text) {
   if (!copied) throw new Error('Não consegui copiar o bloco de código.');
 }
 
+// Quotes (> …) in answers get their own copy button: they are usually prompts to paste.
+function addQuoteButtons(root) {
+  for (const quote of root.querySelectorAll('blockquote:not([data-copy-ready])')) {
+    if (quote.closest('.composer, textarea')) continue;
+    quote.dataset.copyReady = '1';
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'quote-copy';
+    button.dataset.copyQuote = '';
+    button.title = 'Copiar citação';
+    button.setAttribute('aria-label', 'Copiar citação');
+    button.innerHTML = copyIcon;
+    quote.append(button);
+  }
+}
+
 export function bindCodeCopy() {
-  $('#messages').addEventListener('click', async (event) => {
+  const messages = $('#messages');
+  addQuoteButtons(messages);
+  new MutationObserver(() => addQuoteButtons(messages)).observe(messages, { childList: true, subtree: true });
+  messages.addEventListener('click', async (event) => {
+    const quoteButton = event.target.closest('[data-copy-quote]');
+    if (quoteButton) {
+      const quote = quoteButton.closest('blockquote');
+      const clone = quote.cloneNode(true);
+      clone.querySelectorAll('.quote-copy').forEach((b) => b.remove());
+      try {
+        await copyText((clone.innerText || clone.textContent || '').trim());
+        quoteButton.innerHTML = checkIcon; quoteButton.classList.add('copied');
+        setTimeout(() => { if (quoteButton.isConnected) { quoteButton.innerHTML = copyIcon; quoteButton.classList.remove('copied'); } }, 1400);
+      } catch (error) { toast(error.message || 'Não consegui copiar.', 'error'); }
+      return;
+    }
     const button = event.target.closest('[data-copy-code]');
     if (!button) return;
     const code = button.closest('.code-block')?.querySelector('code');

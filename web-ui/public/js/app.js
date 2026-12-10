@@ -1,5 +1,6 @@
 // Entry point: bootstraps data, binds UI events and starts authentication.
 import { initLocalTools } from './local-tools.js';
+import { initDevices } from './devices.js';
 import { bindAccountEvents, refreshAccounts } from './accounts.js';
 import { api } from './api.js';
 import { bindAttachmentEvents } from './attachments.js';
@@ -13,12 +14,14 @@ import { loadDeferredQueue, maybeDrainDeferredQueue } from './deferred-queue.js'
 import { $, $$, debounce, randomKey, toast } from './dom.js';
 import { bindInspectorLayout } from './inspector-layout.js';
 import { bindServerTerminal } from './server-terminal.js';
+import { bindWorkspace } from './workspace.js';
+import { bindComputer } from './computer.js';
 import { bindIntegrationEvents } from './integrations.js';
 import { refreshUsage, refreshVpsHealth, renderUsage } from './inspector.js';
-import { closeSidebar, openSidebar, setConnection, setupComposerViewport, setupInspectorResize, showInspector } from './layout.js';
+import { closeSidebar, openSidebar, setConnection, setupComposerViewport, setupInspectorResize, setupSidebarResize, showInspector } from './layout.js';
 import { scrollConversation } from './messages.js';
 import { populateModels, setChatAccount, setComposerEffort, setComposerModel } from './models.js';
-import { createProject, openProjectDialog, pathIsWithin, renderProjects, selectProject, syncLabelColors, updateProjectDirectoryField, updateWorkingDirectory } from './projects.js';
+import { bindPcProjectDialog, createProject, openProjectDialog, pathIsWithin, renderProjects, selectProject, syncLabelColors, updateProjectDirectoryField, updateWorkingDirectory } from './projects.js';
 import { clearResolvedRateLimitFailure } from './rate-limit.js';
 import { enhanceComposerSelects } from './custom-selects.js';
 import { prepareCompletionSound } from './sound.js';
@@ -89,6 +92,7 @@ export async function bootstrap() {
     state.threads = data.threads || [];
     state.activeThreadIds = new Set(state.threads.filter((thread) => thread.status?.type === 'active').map((thread) => thread.id));
     state.projects = data.projects || [];
+    state.projectGroups = data.projectGroups || [];
     state.defaultCwd = data.defaultCwd || '/';
     state.projectsRoot = data.projectsRoot || `${state.defaultCwd}/projects`;
     if (!state.projects.some((project) => project.id === state.selectedProjectId)) state.selectedProjectId = '';
@@ -133,6 +137,7 @@ async function loadBootstrap() {
 export function bindEvents() {
   bindAttachmentEvents();
   try { initLocalTools(); } catch (error) { console.error('Ferramentas locais indisponíveis na página:', error); }
+  try { initDevices(); } catch (error) { console.error('Painel de computadores indisponível:', error); }
   bindCodeCopy();
   bindLocalPreviews();
   enhanceComposerSelects();
@@ -143,6 +148,9 @@ export function bindEvents() {
   bindInspectorLayout();
   bindServerTerminal();
   setupInspectorResize();
+  setupSidebarResize();
+  try { bindWorkspace(); } catch (error) { console.error('Painel de trabalho indisponível:', error); }
+  try { bindComputer(); } catch (error) { console.error('Aba Computador indisponível:', error); }
   setupComposerViewport();
   $('#closeImagePreview').addEventListener('click', () => $('#imagePreviewDialog').close());
   $('#imagePreviewDialog').addEventListener('click', (event) => {
@@ -287,7 +295,22 @@ export function bindEvents() {
   document.addEventListener('harness-usage-account-changed', renderUsage);
   $('#refreshUsage').addEventListener('click', () => (state.chatAccountId === 'codex' ? refreshUsage(true) : refreshAccounts()).then(() => toast('Painel atualizado.')).catch((error) => toast(error.message, 'error')));
   $('#refreshVpsHealth').addEventListener('click', () => refreshVpsHealth(true));
-  $('#toggleUsage').addEventListener('click', () => showInspector(true));
+  // Wide screens: show/hide the workspace panel (remembered). Narrow screens: open the drawer.
+  const applyPanelHidden = (hidden) => {
+    document.body.classList.toggle('panel-hidden', hidden);
+    $('#toggleUsage').setAttribute('aria-pressed', String(!hidden));
+    $('#toggleUsage').title = hidden ? 'Mostrar painel (Ctrl+Shift+E)' : 'Ocultar painel (Ctrl+Shift+E)';
+    window.dispatchEvent(new Event('resize'));
+  };
+  const togglePanel = () => {
+    if (window.innerWidth <= 980) { showInspector(!$('#inspector').classList.contains('open')); return; }
+    const hidden = !document.body.classList.contains('panel-hidden');
+    localStorage.setItem('harness-panel-hidden', hidden ? '1' : '0');
+    applyPanelHidden(hidden);
+  };
+  applyPanelHidden(localStorage.getItem('harness-panel-hidden') === '1');
+  $('#toggleUsage').addEventListener('click', togglePanel);
+  document.addEventListener('keydown', (event) => { if (event.ctrlKey && event.shiftKey && event.key.toLowerCase() === 'e') { event.preventDefault(); togglePanel(); } });
   $('#closeUsage').addEventListener('click', () => showInspector(false));
   $('#openSidebar').addEventListener('click', openSidebar);
   $('#closeSidebar').addEventListener('click', closeSidebar);
@@ -298,6 +321,7 @@ export function bindEvents() {
   $('#projectCreateDirectory').addEventListener('change', updateProjectDirectoryField);
   $('#cancelProject').addEventListener('click', () => $('#projectDialog').close());
   $('#projectForm').addEventListener('submit', createProject);
+  bindPcProjectDialog();
   window.addEventListener('hashchange', () => {
     const threadId = new URLSearchParams(location.hash.slice(1)).get('thread');
     if (threadId && threadId !== state.selectedThreadId) openThread(threadId);

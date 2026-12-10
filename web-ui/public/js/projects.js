@@ -5,6 +5,7 @@ import { newChat } from './conversation.js';
 import { $, $$, installIcons, toast } from './dom.js';
 import { setCardSummary } from './inspector-layout.js';
 import { state } from './state.js';
+import { ask } from './local-tools.js';
 import { createThreadRow, renderThreads } from './thread-list.js';
 
 let pendingProjectRevealId = '';
@@ -284,12 +285,14 @@ export function renderProjects() {
     list.append(unassignedNode);
   }
 
-  state.projects.forEach((project) => {
+  const buildProjectNode = (project) => {
     const node = document.createElement('div');
     node.className = 'project-tree-node';
     node.dataset.projectId = project.id;
     const row = document.createElement('div');
     row.className = 'project-tree-row';
+    row.dataset.projectId = project.id;
+    row.draggable = true;
     const toggle = document.createElement('button');
     toggle.type = 'button';
     toggle.className = 'project-tree-toggle';
@@ -307,12 +310,13 @@ export function renderProjects() {
     const button = document.createElement('button');
     button.type = 'button';
     button.className = 'project-item' + (project.id === state.selectedProjectId ? ' active' : '');
-    button.title = project.cwd;
+    button.title = project.pcPath ? `${project.cwd}\nNo computador${project.pcDevice ? ` (${project.pcDevice})` : ''}: ${project.pcPath}` : project.cwd;
     if (projectColor(project)) button.style.setProperty('--project-color', projectColor(project));
     button.innerHTML = '<span class="icon" data-icon="folder"></span>';
     const label = document.createElement('span');
     label.className = 'project-item-label';
     label.textContent = project.name;
+    if (project.pcPath) { const pc = document.createElement('i'); pc.className = 'project-pc-mark'; pc.textContent = '🖥'; pc.title = `Pasta no computador: ${project.pcPath}`; label.append(pc); }
     const count = document.createElement('span');
     count.className = 'project-count';
     count.textContent = String(state.threads.filter((thread) => threadBelongsToProject(thread, project)).length);
@@ -329,7 +333,15 @@ export function renderProjects() {
     if (projectColor(project)) colorSwatch.style.setProperty('--project-color', projectColor(project));
     colorButton.append(colorSwatch);
     colorButton.addEventListener('click', () => openProjectColorMenu(project, colorButton));
+    const moveButton = document.createElement('button');
+    moveButton.type = 'button';
+    moveButton.className = 'project-color-trigger project-move-trigger';
+    moveButton.setAttribute('aria-label', `Mover ${project.name} para uma pasta`);
+    moveButton.title = 'Mover para uma pasta';
+    moveButton.textContent = '⋯';
+    moveButton.addEventListener('click', () => openProjectMoveMenu(project, moveButton));
     row.append(toggle, button, newChatButton(project.name, () => selectProject(project.id)), colorButton);
+    if (state.projectGroups.length || canPickPcFolder()) row.append(moveButton);
     node.append(row);
 
     const children = document.createElement('div');
@@ -354,8 +366,9 @@ export function renderProjects() {
       }
     }
     node.append(children);
-    list.append(node);
-  });
+    return node;
+  };
+  renderProjectFolders(list, buildProjectNode);
   installIcons();
   renderConversationContext();
   if (navigation) {
@@ -402,6 +415,7 @@ export function selectProject(id, { folderPath = null, updateActiveThread = fals
     localStorage.removeItem('codex-expanded-project');
   }
   if (project) {
+    if (project.groupId && folderCollapsed(project.groupId)) setFolderCollapsed(project.groupId, false);
     state.expandedProjectId = project.id;
     localStorage.setItem('codex-expanded-project', project.id);
     pendingProjectRevealId = project.id;
@@ -432,6 +446,8 @@ export function updateProjectDirectoryField() {
 }
 
 export function openProjectDialog(createDirectory = false) {
+  pcChoice = null;
+  renderPcChoice();
   $('#projectForm').reset();
   $('#projectName').value = '';
   $('#projectCreateDirectory').checked = createDirectory;
@@ -447,7 +463,7 @@ export async function createProject(event) {
   const cwd = $('#projectPath').value.trim();
   const createDirectory = $('#projectCreateDirectory').checked;
   try {
-    const data = await api('/api/projects', { method: 'POST', body: JSON.stringify({ name, cwd, createDirectory }) });
+    const data = await api('/api/projects', { method: 'POST', body: JSON.stringify({ name, cwd, createDirectory, ...(pcChoice ? { pcPath: pcChoice.path, pcDevice: pcChoice.host } : {}) }) });
     state.projects = data.projects || [];
     $('#projectDialog').close();
     $('#projectForm').reset();
@@ -457,4 +473,332 @@ export async function createProject(event) {
   } catch (error) {
     toast(error.message, 'error');
   }
+}
+
+// ── Projetos que vivem no computador do usuário (Harness Desktop) ───────
+// The agent runs on the VPS, so such a project keeps a VPS folder for notes and remembers the PC folder;
+// the first message of each conversation tells the agent to use pc_shell / pc_arquivo there.
+
+let pcChoice = null; // { path, host } chosen in the new-project dialog
+const canPickPcFolder = () => typeof window.harnessDesktop?.pickFolder === 'function';
+
+function renderPcChoice() {
+  const row = $('#projectPcRow');
+  if (!row) return;
+  row.hidden = !canPickPcFolder();
+  $('#projectPcPath').textContent = pcChoice ? pcChoice.path : 'Opcional: use quando o código já está neste computador.';
+  $('#projectPcClear').hidden = !pcChoice;
+  $('#projectPcPick').textContent = pcChoice ? '🖥 Trocar a pasta…' : '🖥 Escolher uma pasta deste computador…';
+  const box = $('#projectCreateDirectory');
+  if (pcChoice) { box.checked = true; box.disabled = true; } else box.disabled = false;
+  updateProjectDirectoryField();
+}
+
+async function pickPcFolder() {
+  try {
+    const picked = await window.harnessDesktop.pickFolder();
+    if (!picked) return null;
+    return picked;
+  } catch (error) { toast(`Não foi possível abrir o seletor de pastas: ${error.message}`, 'error'); return null; }
+}
+
+const folderName = (path) => String(path).replace(/[\\/]+$/, '').split(/[\\/]/).pop() || 'projeto';
+
+async function linkPcFolder(project, remove = false) {
+  const picked = remove ? { path: '', host: '' } : await pickPcFolder();
+  if (!picked) return;
+  try {
+    const data = await api(`/api/projects/${encodeURIComponent(project.id)}/pc-folder`, { method: 'PUT', body: JSON.stringify({ pcPath: picked.path, pcDevice: picked.host }) });
+    state.projects = data.projects || state.projects;
+    renderProjects();
+    toast(remove ? 'Pasta do computador desvinculada.' : `Pasta vinculada: ${picked.path}`);
+  } catch (error) { toast(error.message, 'error'); }
+}
+
+export function bindPcProjectDialog() {
+  $('#projectPcPick')?.addEventListener('click', async () => {
+    const picked = await pickPcFolder();
+    if (!picked) return;
+    pcChoice = picked;
+    if (!$('#projectName').value.trim()) $('#projectName').value = folderName(picked.path);
+    renderPcChoice();
+  });
+  $('#projectPcClear')?.addEventListener('click', () => { pcChoice = null; renderPcChoice(); });
+}
+
+// ── Pastas (empresas/áreas) ─────────────────────────────────────────────
+// Folders group projects in the sidebar. Drag a project onto a folder (or between projects) to file it;
+// the "⋯" menu does the same for touch screens. Without any folder the tree looks exactly as before.
+
+const COLLAPSED_KEY = 'codex-folders-collapsed';
+let drag = null; // { kind: 'project' | 'group', id }
+let folderUiBound = false;
+
+function folderState() {
+  if (!state.foldersCollapsed) {
+    try { state.foldersCollapsed = JSON.parse(localStorage.getItem(COLLAPSED_KEY) || '{}') || {}; } catch { state.foldersCollapsed = {}; }
+  }
+  return state.foldersCollapsed;
+}
+const folderCollapsed = (id) => Boolean(folderState()[id]);
+function setFolderCollapsed(id, collapsed) {
+  const map = folderState();
+  if (collapsed) map[id] = true; else delete map[id];
+  try { localStorage.setItem(COLLAPSED_KEY, JSON.stringify(map)); } catch { /* per-browser convenience */ }
+}
+
+function folderIcon() {
+  return '<svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" opacity=".9"/></svg>';
+}
+
+function renderProjectFolders(list, buildProjectNode) {
+  bindFolderUi(list);
+  const groups = state.projectGroups || [];
+  if (!groups.length) { state.projects.forEach((project) => list.append(buildProjectNode(project))); return; }
+  const section = (group, projects) => {
+    const collapsed = group ? folderCollapsed(group.id) : folderCollapsed('__none');
+    const box = document.createElement('div');
+    box.className = `project-group${group ? '' : ' unfiled'}`;
+    box.dataset.groupId = group?.id || '';
+    const head = document.createElement('div');
+    head.className = 'project-group-head';
+    head.dataset.groupId = group?.id || '';
+    if (group) head.draggable = true;
+    const toggle = document.createElement('button');
+    toggle.type = 'button';
+    toggle.className = 'project-group-toggle';
+    toggle.setAttribute('aria-expanded', String(!collapsed));
+    toggle.title = collapsed ? 'Expandir pasta' : 'Recolher pasta';
+    toggle.innerHTML = `<span class="project-group-chevron">▾</span><span class="project-group-ico">${folderIcon()}</span><span class="project-group-name"></span><span class="project-count">${projects.length}</span>`;
+    toggle.querySelector('.project-group-name').textContent = group?.name || 'Outros projetos';
+    toggle.addEventListener('click', () => { setFolderCollapsed(group?.id || '__none', !collapsed); renderProjects(); });
+    head.append(toggle);
+    if (group) {
+      const more = document.createElement('button');
+      more.type = 'button';
+      more.className = 'project-color-trigger project-group-more';
+      more.setAttribute('aria-label', `Opções da pasta ${group.name}`);
+      more.title = 'Opções da pasta';
+      more.textContent = '⋯';
+      more.addEventListener('click', () => openGroupMenu(group, more));
+      head.append(more);
+    }
+    box.append(head);
+    const body = document.createElement('div');
+    body.className = 'project-group-body';
+    body.hidden = collapsed;
+    if (projects.length) projects.forEach((project) => body.append(buildProjectNode(project)));
+    else {
+      const empty = document.createElement('div');
+      empty.className = 'project-tree-empty';
+      empty.textContent = group ? 'Arraste projetos para esta pasta.' : 'Todos os projetos estão em pastas.';
+      body.append(empty);
+    }
+    box.append(body);
+    return box;
+  };
+  groups.forEach((group) => list.append(section(group, state.projects.filter((project) => project.groupId === group.id))));
+  const loose = state.projects.filter((project) => !groups.some((group) => group.id === project.groupId));
+  list.append(section(null, loose));
+}
+
+function clearDrop() {
+  $$('.drop-target, .drop-before, .drop-after').forEach((node) => node.classList.remove('drop-target', 'drop-before', 'drop-after'));
+}
+
+function bindFolderUi(list) {
+  if (folderUiBound) return;
+  folderUiBound = true;
+  $('#addGroup')?.addEventListener('click', () => openGroupDialog(null));
+  $('#cancelGroup')?.addEventListener('click', () => $('#groupDialog').close());
+  $('#groupForm')?.addEventListener('submit', submitGroupDialog);
+  list.addEventListener('dragstart', (event) => {
+    const row = event.target.closest?.('.project-tree-row[data-project-id]');
+    const head = event.target.closest?.('.project-group-head[data-group-id]');
+    if (row && !row.closest('.unassigned-tree-node')) drag = { kind: 'project', id: row.dataset.projectId };
+    else if (head?.dataset.groupId) drag = { kind: 'group', id: head.dataset.groupId };
+    else return;
+    event.dataTransfer.effectAllowed = 'move';
+    event.dataTransfer.setData('text/plain', `${drag.kind}:${drag.id}`);
+    document.body.classList.add('dragging-folders');
+  });
+  list.addEventListener('dragover', (event) => {
+    if (!drag) return;
+    const target = dropTarget(event);
+    clearDrop();
+    if (!target) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'move';
+    target.node.classList.add(target.cls);
+  });
+  list.addEventListener('dragleave', (event) => { if (!list.contains(event.relatedTarget)) clearDrop(); });
+  list.addEventListener('drop', (event) => {
+    if (!drag) return;
+    const target = dropTarget(event);
+    const current = drag;
+    clearDrop();
+    if (!target) return;
+    event.preventDefault();
+    drag = null;
+    document.body.classList.remove('dragging-folders');
+    if (current.kind === 'project') moveProject(current.id, target.groupId, target.beforeId || '');
+    else reorderGroup(current.id, target.groupId);
+  });
+  list.addEventListener('dragend', () => { drag = null; clearDrop(); document.body.classList.remove('dragging-folders'); });
+}
+
+/** Where would the dragged item land? Returns the element to highlight and the target folder/position. */
+function dropTarget(event) {
+  const head = event.target.closest?.('.project-group-head');
+  const row = event.target.closest?.('.project-tree-row[data-project-id]');
+  const group = event.target.closest?.('.project-group');
+  if (drag.kind === 'group') {
+    if (!head?.dataset.groupId || head.dataset.groupId === drag.id) return null;
+    return { node: head, cls: 'drop-before', groupId: head.dataset.groupId };
+  }
+  if (row && row.dataset.projectId !== drag.id && !row.closest('.unassigned-tree-node')) {
+    const rect = row.getBoundingClientRect();
+    const before = event.clientY < rect.top + rect.height / 2;
+    const projects = state.projects;
+    const targetProject = projects.find((project) => project.id === row.dataset.projectId);
+    let beforeId = row.dataset.projectId;
+    if (!before) {
+      const next = projects.slice(projects.indexOf(targetProject) + 1).find((project) => (project.groupId || '') === (targetProject.groupId || '') && project.id !== drag.id);
+      beforeId = next?.id || '';
+    }
+    return { node: row, cls: before ? 'drop-before' : 'drop-after', groupId: targetProject?.groupId || '', beforeId };
+  }
+  if (group) return { node: group.querySelector('.project-group-head'), cls: 'drop-target', groupId: group.dataset.groupId || '' };
+  return null;
+}
+
+async function reloadProjects() {
+  const data = await api('/api/projects');
+  state.projects = data.projects || [];
+  state.projectGroups = data.groups || [];
+  renderProjects();
+}
+
+async function moveProject(projectId, groupId, beforeId) {
+  const projects = state.projects;
+  const index = projects.findIndex((project) => project.id === projectId);
+  if (index < 0) return;
+  const [project] = projects.splice(index, 1);
+  if (groupId) project.groupId = groupId; else delete project.groupId;
+  const at = beforeId ? projects.findIndex((item) => item.id === beforeId) : -1;
+  if (at >= 0) projects.splice(at, 0, project); else projects.push(project);
+  if (groupId) setFolderCollapsed(groupId, false);
+  renderProjects();
+  try {
+    const data = await api(`/api/projects/${encodeURIComponent(projectId)}/move`, { method: 'PUT', body: JSON.stringify({ groupId, beforeId }) });
+    state.projects = data.projects || state.projects;
+    state.projectGroups = data.groups || state.projectGroups;
+    renderProjects();
+  } catch (error) {
+    toast(`Não foi possível mover o projeto: ${error.message}`, 'error');
+    reloadProjects().catch(() => {});
+  }
+}
+
+async function reorderGroup(groupId, beforeGroupId) {
+  const ids = state.projectGroups.map((group) => group.id).filter((id) => id !== groupId);
+  const at = beforeGroupId ? ids.indexOf(beforeGroupId) : -1;
+  if (at >= 0) ids.splice(at, 0, groupId); else ids.push(groupId);
+  const byId = new Map(state.projectGroups.map((group) => [group.id, group]));
+  state.projectGroups = ids.map((id) => byId.get(id));
+  renderProjects();
+  try { await api('/api/project-groups/order', { method: 'PUT', body: JSON.stringify({ ids }) }); }
+  catch (error) { toast(`Não foi possível reordenar: ${error.message}`, 'error'); reloadProjects().catch(() => {}); }
+}
+
+let editingGroup = null;
+function openGroupDialog(group) {
+  editingGroup = group;
+  $('#groupDialogTitle').textContent = group ? 'Renomear pasta' : 'Nova pasta';
+  $('#groupName').value = group?.name || '';
+  $('#groupDialog').showModal();
+  $('#groupName').focus();
+  $('#groupName').select();
+}
+
+async function submitGroupDialog(event) {
+  event.preventDefault();
+  const name = $('#groupName').value.trim();
+  if (!name) { toast('Informe o nome da pasta.', 'error'); return; }
+  try {
+    if (editingGroup) {
+      const data = await api(`/api/project-groups/${encodeURIComponent(editingGroup.id)}`, { method: 'PUT', body: JSON.stringify({ name }) });
+      state.projectGroups = data.groups || state.projectGroups;
+    } else {
+      const data = await api('/api/project-groups', { method: 'POST', body: JSON.stringify({ name }) });
+      state.projectGroups = data.groups || state.projectGroups;
+      if (data.group) setFolderCollapsed(data.group.id, false);
+    }
+    $('#groupDialog').close();
+    renderProjects();
+  } catch (error) { toast(error.message, 'error'); }
+}
+
+function menuPopover(title, items, trigger) {
+  closeProjectColorMenus();
+  const popover = document.createElement('div');
+  popover.className = 'project-color-popover project-folder-popover';
+  popover.setAttribute('popover', 'auto');
+  popover.setAttribute('role', 'menu');
+  const heading = document.createElement('strong');
+  heading.textContent = title;
+  popover.append(heading);
+  for (const item of items) {
+    const choice = document.createElement('button');
+    choice.type = 'button';
+    choice.className = 'project-color-choice';
+    choice.setAttribute('role', 'menuitem');
+    if (item.checked) choice.setAttribute('aria-current', 'true');
+    if (item.danger) choice.classList.add('danger');
+    choice.textContent = `${item.checked ? '✓ ' : ''}${item.label}`;
+    choice.addEventListener('click', () => { popover.hidePopover(); item.run(); });
+    popover.append(choice);
+  }
+  document.body.append(popover);
+  popover.showPopover();
+  const rect = trigger.getBoundingClientRect();
+  const height = popover.getBoundingClientRect().height;
+  popover.style.left = `${Math.max(8, Math.min(innerWidth - 208, rect.right - 204))}px`;
+  popover.style.top = `${Math.max(8, Math.min(innerHeight - height - 8, rect.bottom + 5))}px`;
+  popover.querySelector('button')?.focus();
+}
+
+function openProjectMoveMenu(project, trigger) {
+  const items = [];
+  if ((state.projectGroups || []).length) {
+    for (const group of state.projectGroups) items.push({ label: group.name, checked: project.groupId === group.id, run: () => moveProject(project.id, group.id, '') });
+    items.push({ label: 'Outros projetos (sem pasta)', checked: !project.groupId, run: () => moveProject(project.id, '', '') });
+  }
+  if (canPickPcFolder()) {
+    items.push({ label: project.pcPath ? `Trocar a pasta do computador (${project.pcPath})` : 'Vincular uma pasta do computador…', run: () => linkPcFolder(project) });
+    if (project.pcPath) items.push({ label: 'Desvincular a pasta do computador', danger: true, run: () => linkPcFolder(project, true) });
+  }
+  menuPopover(`Mover “${project.name}” para`, items, trigger);
+}
+
+function openGroupMenu(group, trigger) {
+  const ids = state.projectGroups.map((item) => item.id);
+  const index = ids.indexOf(group.id);
+  const items = [{ label: 'Renomear', run: () => openGroupDialog(group) }];
+  if (index > 0) items.push({ label: 'Subir', run: () => reorderGroup(group.id, ids[index - 1]) });
+  if (index < ids.length - 1) items.push({ label: 'Descer', run: () => reorderGroup(group.id, ids[index + 2] || '') });
+  items.push({ label: 'Excluir pasta (mantém os projetos)', danger: true, run: () => deleteGroup(group) });
+  menuPopover(group.name, items, trigger);
+}
+
+async function deleteGroup(group) {
+  const count = state.projects.filter((project) => project.groupId === group.id).length;
+  const ok = await ask(`Excluir a pasta “${group.name}”? ${count ? `Os ${count} projeto(s) dentro dela continuam existindo e ficam sem pasta.` : 'Ela está vazia.'} Nenhuma conversa ou arquivo é apagado.`, 'Excluir pasta');
+  if (!ok) return;
+  try {
+    const data = await api(`/api/project-groups/${encodeURIComponent(group.id)}`, { method: 'DELETE' });
+    state.projectGroups = data.groups || [];
+    state.projects = data.projects || state.projects;
+    renderProjects();
+  } catch (error) { toast(error.message, 'error'); }
 }

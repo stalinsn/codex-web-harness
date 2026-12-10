@@ -23,6 +23,15 @@ export async function buildTurnInput(threadId, text, body) {
   return { input, cleanup: () => cleanupTurnUploads(config.uploadDir, threadId, imageParts, fileParts) };
 }
 
+/** First message of a conversation in a project that lives on the user's computer: tell the agent where the code is. */
+async function addPcContext(body) {
+  if (body.threadId || typeof body.text !== 'string' || !body.text.trim() || typeof body.cwd !== 'string') return;
+  const project = findProjectForCwd(await getProjects(), body.cwd);
+  if (!project?.pcPath) return;
+  const device = project.pcDevice ? ` (${project.pcDevice})` : '';
+  body.text = `${body.text.trim()}\n\n[Contexto do projeto “${project.name}”: o código fica no computador do usuário${device}, na pasta ${project.pcPath}. Para ler, editar e rodar comandos nele use pc_shell e pc_arquivo com essa pasta (consulte pc_status antes). A pasta da VPS ${project.cwd} serve só para anotações e arquivos auxiliares.]`;
+}
+
 /** A message for a harness-held conversation (non-Codex account or extra Codex account). */
 async function sendLocalTurn(res, body, { providerChat, codex }) {
   const text = typeof body.text === 'string' ? body.text.trim() : '';
@@ -103,6 +112,7 @@ export function registerTurnRoutes(router, { codex, events, providerChat, accoun
 
   router.post('/api/turn', async ({ req, res }) => {
     const body = routeNewTurnAccount(await readBody(req), accounts);
+    await addPcContext(body);
     const accountId = typeof body.accountId === 'string' ? body.accountId : '';
     if (isLocalThread(body.threadId) || (accountId && accountId !== 'codex')) return sendLocalTurn(res, body, { providerChat, codex });
     const accessMode = body.accessMode == null ? '' : String(body.accessMode);

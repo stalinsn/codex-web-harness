@@ -62,6 +62,8 @@ export async function getProjects() {
         name: project.name,
         cwd: project.cwd,
         threadIds: Array.isArray(project.threadIds) ? project.threadIds.filter((id) => typeof id === 'string') : [],
+        ...(typeof project.groupId === 'string' && project.groupId ? { groupId: project.groupId } : {}),
+        ...(typeof project.pcPath === 'string' && project.pcPath ? { pcPath: project.pcPath, pcDevice: typeof project.pcDevice === 'string' ? project.pcDevice : '' } : {}),
       }));
   } catch (error) {
     if (error.code === 'ENOENT') return [];
@@ -69,10 +71,37 @@ export async function getProjects() {
   }
 }
 
-export async function saveProjects(projects) {
+/** Company/area folders that group projects in the sidebar. Stored next to the projects in web-projects.json. */
+export async function getProjectGroups() {
+  try {
+    const stored = JSON.parse(await readFile(config.projectsFile, 'utf8'));
+    if (!Array.isArray(stored.groups)) return [];
+    return stored.groups
+      .filter((group) => group && typeof group.id === 'string' && typeof group.name === 'string')
+      .map((group) => ({ id: group.id, name: group.name }));
+  } catch (error) {
+    if (error.code === 'ENOENT') return [];
+    throw error;
+  }
+}
+
+export async function saveProjects(projects, groups) {
+  const keptGroups = groups ?? await getProjectGroups();
+  const known = new Set(keptGroups.map((group) => group.id));
+  const clean = projects.map((project) => (project.groupId && !known.has(project.groupId) ? (({ groupId, ...rest }) => rest)(project) : project));
   const temporary = join(config.codexHome, `web-projects-${randomUUID()}.tmp`);
-  await writeFile(temporary, `${JSON.stringify({ projects }, null, 2)}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+  await writeFile(temporary, `${JSON.stringify({ projects: clean, groups: keptGroups }, null, 2)}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
   await rename(temporary, config.projectsFile);
+}
+
+/** A folder on the user's computer (Harness Desktop) tied to a project, e.g. C:\\Users\\me\\code\\site. */
+export function cleanPcPath(value) {
+  const path = typeof value === 'string' ? value.trim() : '';
+  if (!path) return '';
+  if (path.length > 300 || /[\0\r\n]/.test(path) || !(/^[a-zA-Z]:[\\/]/.test(path) || path.startsWith('\\\\') || path.startsWith('/'))) {
+    throw httpError('Informe o caminho completo da pasta no computador, por exemplo C:\\Users\\voce\\projetos\\site.', 400);
+  }
+  return path;
 }
 
 /** The most specific project whose folder contains `cwd`. */

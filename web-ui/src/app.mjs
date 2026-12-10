@@ -21,10 +21,12 @@ import { registerTaskRoutes } from './routes/tasks.mjs';
 import { registerTerminalRoutes } from './routes/terminal.mjs';
 import { registerThreadRoutes } from './routes/threads.mjs';
 import { registerTurnRoutes } from './routes/turns.mjs';
+import { DEVICE_LINK_PREFIX, handleDeviceBridge, handleDeviceLink, registerDeviceRoutes } from './routes/devices.mjs';
+import { bridgeAllowed } from './routes/local-tools.mjs';
 
-export function createRequestHandler({ auth, codex, events, assets, accounts, orchestrator, logins, terminal, localThreads, providerChat, integrations, localTools }) {
+export function createRequestHandler({ auth, codex, events, assets, accounts, orchestrator, logins, terminal, localThreads, providerChat, integrations, localTools, devices }) {
   const router = new Router();
-  const deps = { codex, events, accounts, orchestrator, logins, terminal, localThreads, providerChat, integrations, localTools };
+  const deps = { codex, events, accounts, orchestrator, logins, terminal, localThreads, providerChat, integrations, localTools, devices };
   registerSystemRoutes(router, deps);
   registerLocalFileRoutes(router);
   // Harness-held conversations first: their /api/threads/ext-… routes shadow the Codex ones.
@@ -38,6 +40,7 @@ export function createRequestHandler({ auth, codex, events, assets, accounts, or
   registerIntegrationRoutes(router, deps);
   registerLocalToolRoutes(router, deps);
   registerSkillRoutes(router, deps);
+  registerDeviceRoutes(router, deps);
 
   async function handleRequest(req, res) {
     applySecurityHeaders(res);
@@ -52,13 +55,13 @@ export function createRequestHandler({ auth, codex, events, assets, accounts, or
     if (pathName === null) return fail(res, 404, 'Rota não encontrada.');
     // Android release files are read from disk on every request, so a new APK is live as soon
     // as it is published (the static asset cache would otherwise need a service restart).
-    const release = /^\/(android-release\.json|android\.html|Codex-Harness-Android-[0-9.]{1,12}\.apk)$/u.exec(pathName);
+    const release = /^\/(android-release\.json|android\.html|Codex-Harness-Android-[0-9.]{1,12}\.apk|desktop-release\.json|Harness-Desktop-[0-9.]{1,12}-(?:win-x64|app)\.zip|Harness-Desktop-Setup-[0-9.]{1,12}\.exe)$/u.exec(pathName);
     if (release && (req.method === 'GET' || req.method === 'HEAD')) {
       const file = joinPath(appConfig.publicDir, release[1]);
       const info = await statFile(file).catch(() => null);
       if (!info?.isFile()) return fail(res, 404, 'Arquivo não encontrado.');
-      const type = release[1].endsWith('.json') ? 'application/json; charset=utf-8' : release[1].endsWith('.html') ? 'text/html; charset=utf-8' : 'application/vnd.android.package-archive';
-      res.writeHead(200, { 'Content-Type': type, 'Content-Length': info.size, 'Cache-Control': release[1].endsWith('.apk') ? 'public, max-age=86400' : 'no-cache', 'X-Content-Type-Options': 'nosniff' });
+      const type = release[1].endsWith('.json') ? 'application/json; charset=utf-8' : release[1].endsWith('.html') ? 'text/html; charset=utf-8' : release[1].endsWith('.zip') ? 'application/zip' : release[1].endsWith('.exe') ? 'application/vnd.microsoft.portable-executable' : 'application/vnd.android.package-archive';
+      res.writeHead(200, { 'Content-Type': type, 'Content-Length': info.size, 'Cache-Control': /\.(apk|zip|exe)$/u.test(release[1]) ? 'public, max-age=86400' : 'no-cache', 'X-Content-Type-Options': 'nosniff', ...(release[1].endsWith('.exe') ? { 'Content-Disposition': `attachment; filename="${release[1]}"` } : {}) });
       if (req.method === 'HEAD') return res.end();
       return createReadStream(file).pipe(res);
     }
@@ -71,6 +74,14 @@ export function createRequestHandler({ auth, codex, events, assets, accounts, or
         console.error('Falha interna no fluxo de autenticação do Codex.');
         return fail(res, 500, 'Não foi possível concluir a autenticação. Tente novamente.');
       }
+    }
+    // Harness Desktop app channel: device token, outbound long-poll from the computer.
+    if (devices && pathName.startsWith(DEVICE_LINK_PREFIX)) return handleDeviceLink(devices, req, res, pathName);
+    // Computer-control tools for the MCP process: same loopback + token gate as the local tools.
+    if (devices && localTools && pathName.startsWith(`${LOCAL_BRIDGE_PREFIX}pc/`)) {
+      const denied = bridgeAllowed(localTools, req);
+      if (denied) return fail(res, denied.status, denied.message);
+      return handleDeviceBridge(devices, req, res, pathName.slice(`${LOCAL_BRIDGE_PREFIX}pc/`.length));
     }
     // Local tools bridge for the MCP process (loopback + bearer token, no browser session).
     if (localTools && pathName.startsWith(LOCAL_BRIDGE_PREFIX)) return handleLocalBridge(localTools, req, res, pathName);
