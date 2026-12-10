@@ -34,7 +34,9 @@ export function captureToken(raw, pattern) {
 
 /** Links and device codes in the visible text; wrapped URLs are re-joined. */
 export function extractHints(text, cols, provider = '') {
-  const lines = plainText(text).split('\n').map((line) => line.replace(/[│┃║|]\s*$/, '').replace(/^\s*[│┃║|]\s?/, ''));
+  // The last write can stop in the middle of an OSC sequence.
+  const completeText = text.replace(/\x1b\][^\x07\x1b]*(?:\x1b)?$/, '');
+  const lines = plainText(completeText).split('\n').map((line) => line.replace(/[│┃║|]\s*$/, '').replace(/^\s*[│┃║|]\s?/, ''));
   const joined = [];
   for (let index = 0; index < lines.length; index += 1) {
     let line = lines[index];
@@ -45,14 +47,17 @@ export function extractHints(text, cols, provider = '') {
     joined.push(line);
   }
   const all = joined.join('\n');
-  const links = [...new Set([...all.matchAll(/https?:\/\/[^\s"'<>]+[^\s"'<>.,;:)]/g)].map(([url]) => url))]
+  const oscLinks = [...text.matchAll(/\x1b\]8;[^;\r\n]*;(https?:\/\/[^\s\x07\x1b]+)(?:\x07|\x1b\\)/g)].map(([, url]) => url);
+  const visibleLinks = [...all.matchAll(/https?:\/\/[^\s"'<>]+[^\s"'<>.,;:)]/g)].map(([url]) => url);
+  const links = [...new Set([...visibleLinks, ...oscLinks])]
     // Claude's authorization endpoint rejects a URL without its state value. While
     // Claude streams the long URL, only expose it once the entire query is present.
     .filter((value) => {
       if (provider !== 'claude-code') return true;
       try {
         const url = new URL(value);
-        return ['claude.ai', 'claude.com'].includes(url.hostname)
+        return url.protocol === 'https:'
+          && ['claude.ai', 'claude.com'].includes(url.hostname)
           && url.pathname === '/oauth/authorize'
           && (url.searchParams.get('state') || '').length >= 16
           && (url.searchParams.get('code_challenge') || '').length >= 16

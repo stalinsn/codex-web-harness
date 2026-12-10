@@ -24,3 +24,14 @@ test('tokens are captured only when complete and never glued to the next word', 
   assert.equal(captureToken(`Your token:\n${token}\x1b[2K\x1b[1GStore it`, pattern)[0], token);
   assert.equal(captureToken(`${token}\r\n`, pattern)[0], token);
 });
+
+test('Claude authorization links can be recovered from OSC 8 labels', () => {
+  const url = 'https://claude.ai/oauth/authorize?state=0123456789abcdef&code_challenge=0123456789abcdef&code_challenge_method=S256';
+  const hyperlink = (target, end) => `\x1b]8;;${target}${end}Open Claude\x1b]8;;${end}`;
+  for (const end of ['\x07', '\x1b\\']) {
+    assert.deepEqual(extractHints(hyperlink(url, end), 80, 'claude-code').links, [url]);
+    assert.deepEqual(extractHints(hyperlink(url.replace('S256', ''), end), 80, 'claude-code').links, []);
+    assert.deepEqual(extractHints(hyperlink(url.replace('https:', 'http:'), end), 80, 'claude-code').links, []);
+  }
+  assert.deepEqual(extractHints(`\x1b]8;;${url}`, 80, 'claude-code').links, []);
+});

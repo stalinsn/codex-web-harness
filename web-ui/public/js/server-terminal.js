@@ -2,6 +2,7 @@
 import { api } from './api.js';
 import { $, toast } from './dom.js';
 import { setCardSummary } from './inspector-layout.js';
+import { bindTerminalInteraction } from './terminal-interaction.js';
 import { loadXterm } from './wizard.js';
 
 const terminal = { session: null, term: null, lastSeq: 0, loading: false, starting: false, pending: [], input: '', inputTimer: null, inputChain: Promise.resolve() };
@@ -58,6 +59,7 @@ async function mountTerminal(session, { reset = false } = {}) {
       fontFamily: "'IBM Plex Mono', ui-monospace, monospace",
       theme: { background: '#111216', foreground: '#e3e4ea', cursor: '#b8c1ff', selectionBackground: '#3c4370' },
     });
+    bindTerminalInteraction(term);
     term.open(host);
     term.onData(queueInput);
     terminal.term = term;

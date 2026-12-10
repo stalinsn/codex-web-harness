@@ -6,6 +6,7 @@ import { api } from './api.js';
 import { PREFIX } from './config.js';
 import { $, $$, escapeHtml, installIcons, toast } from './dom.js';
 import { state } from './state.js';
+import { bindTerminalInteraction, copyTerminalText, openTerminalLink, webLink } from './terminal-interaction.js';
 
 const BLURBS = {
   codex: 'Outra conta ChatGPT/Codex. Login oficial por código de dispositivo; os modelos são lidos da CLI.',
@@ -41,7 +42,8 @@ export function loadXterm() {
 function completeClaudeAuthorizationUrl(value) {
   try {
     const url = new URL(value);
-    return ['claude.ai', 'claude.com'].includes(url.hostname)
+    return url.protocol === 'https:'
+      && ['claude.ai', 'claude.com'].includes(url.hostname)
       && url.pathname === '/oauth/authorize'
       && (url.searchParams.get('state') || '').length >= 16
       && (url.searchParams.get('code_challenge') || '').length >= 16
@@ -54,7 +56,7 @@ function completeClaudeAuthorizationUrl(value) {
 async function copyClaudeAuthorizationUrl(session) {
   const account = state.accounts.find((item) => item.id === session.accountId);
   if (account?.provider !== 'claude-code') return;
-  const url = (session.hints?.links || []).map(completeClaudeAuthorizationUrl).find(Boolean);
+  const url = (session.hints?.links || []).map(completeClaudeAuthorizationUrl).filter(Boolean).at(-1);
   if (!url) {
     toast('O link ainda está sendo carregado. Aguarde aparecer o botão de autorização.');
     return;
@@ -210,19 +212,18 @@ function attachSession(session) {
     fontFamily: "'IBM Plex Mono', ui-monospace, monospace",
     theme: { background: '#121317', foreground: '#e3e4ea', cursor: '#b8c1ff', selectionBackground: '#3c4370' },
   });
-  if (window.WebLinksAddon) term.loadAddon(new window.WebLinksAddon.WebLinksAddon((event, uri) => {
+  bindTerminalInteraction(term, (event, uri) => {
     const account = state.accounts.find((item) => item.id === session.accountId);
-    if (account?.provider === 'claude-code') {
-      try {
-        const parsed = new URL(uri);
-        if (['claude.ai', 'claude.com'].includes(parsed.hostname) && parsed.pathname === '/oauth/authorize' && !completeClaudeAuthorizationUrl(uri)) {
-          toast('O link do Claude ainda está incompleto. Aguarde aparecer “Abrir link de autorização” e use esse botão.', 'error');
-          return;
-        }
-      } catch { /* Let the browser handle regular terminal links. */ }
+    const url = webLink(uri);
+    if (account?.provider === 'claude-code' && url
+        && ['claude.ai', 'claude.com'].includes(url.hostname)
+        && url.pathname === '/oauth/authorize' && !completeClaudeAuthorizationUrl(uri)) {
+      event.preventDefault();
+      toast('O link do Claude ainda está incompleto. Aguarde aparecerem os botões de autorização.', 'error');
+      return;
     }
-    window.open(uri, '_blank', 'noopener');
-  }));
+    openTerminalLink(event, uri);
+  });
   term.open($('#wizardTerminal'));
   term.write(session.output || '');
   term.onData((data) => {
@@ -239,10 +240,16 @@ function attachSession(session) {
 
 function renderHints(hints = { links: [], codes: [] }, session = null) {
   const account = session && state.accounts.find((item) => item.id === session.accountId);
-  const availableLinks = account?.provider === 'claude-code'
-    ? hints.links.map(completeClaudeAuthorizationUrl).filter(Boolean)
-    : hints.links;
-  const links = availableLinks.map((url, index) => `<a class="primary-button wizard-link" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${index === availableLinks.length - 1 ? 'Abrir link de autorização' : 'Abrir link anterior'}</a><button type="button" class="secondary-button" data-copy="${escapeHtml(url)}">Copiar link</button>`).slice(-1).join('');
+  const url = hints.links.map((value) => account?.provider === 'claude-code'
+    ? completeClaudeAuthorizationUrl(value)
+    : webLink(value)?.href).filter(Boolean).at(-1);
+  const escaped = url ? escapeHtml(url) : '';
+  const desktop = window.harnessDesktop;
+  const links = url
+    ? `<a class="primary-button wizard-link" href="${escaped}" target="_blank" rel="noopener noreferrer">${desktop ? 'Abrir no navegador padrão' : 'Abrir link de autorização'}</a>
+      ${desktop?.openIntegratedLink ? `<button type="button" class="secondary-button" data-integrated-link="${escaped}">Abrir no navegador integrado</button>` : ''}
+      <button type="button" class="secondary-button" data-copy="${escaped}">Copiar link</button>`
+    : '';
   const codes = hints.codes.map((code) => `<button type="button" class="wizard-code" data-copy="${escapeHtml(code)}" title="Copiar código">${escapeHtml(code)}</button>`).join('');
   const waitingForClaudeLink = account?.provider === 'claude-code' && session.status === 'running' && !links;
   $('#wizardHints').innerHTML = links + codes;
@@ -476,9 +483,14 @@ export function bindWizardEvents() {
   });
   $('#wizardStop').addEventListener('click', stopSession);
   $('#wizardHints').addEventListener('click', async (event) => {
+    const integrated = event.target.closest('[data-integrated-link]')?.dataset.integratedLink;
+    if (integrated) {
+      try { await window.harnessDesktop.openIntegratedLink(integrated); }
+      catch { toast('Não foi possível abrir o navegador integrado.', 'error'); }
+      return;
+    }
     const value = event.target.closest('[data-copy]')?.dataset.copy;
-    if (!value) return;
-    try { await navigator.clipboard.writeText(value); toast('Copiado.'); } catch { window.prompt('Copie:', value); }
+    if (value) await copyTerminalText(value);
   });
   $('#wizardSecretForm').addEventListener('submit', saveSecret);
   $('#wizardAnother').addEventListener('click', () => openWizard());
