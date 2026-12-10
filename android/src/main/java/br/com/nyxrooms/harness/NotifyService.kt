@@ -16,6 +16,7 @@ import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.Executors
 
 /**
  * Background notifications without Firebase: keeps one Server-Sent Events connection to the
@@ -44,7 +45,8 @@ class NotifyService : Service() {
     private var worker: Thread? = null
     private val startedAt = System.currentTimeMillis()
     private val taskStatus = mutableMapOf<String, String>()
-    private var nextId = 100
+    private val previews = Executors.newSingleThreadExecutor()
+    private val nextId = java.util.concurrent.atomic.AtomicInteger(100)
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -60,7 +62,7 @@ class NotifyService : Service() {
         return START_STICKY
     }
 
-    override fun onDestroy() { running = false; worker?.interrupt(); super.onDestroy() }
+    override fun onDestroy() { running = false; worker?.interrupt(); previews.shutdownNow(); super.onDestroy() }
 
     private fun channels() {
         if (Build.VERSION.SDK_INT < 26) return
@@ -69,19 +71,24 @@ class NotifyService : Service() {
         manager.createNotificationChannel(NotificationChannel(EVENTS_CHANNEL, "Respostas e execuções", NotificationManager.IMPORTANCE_HIGH))
     }
 
-    private fun notification(channel: String, title: String, text: String, threadId: String?, ongoing: Boolean = false): Notification {
+    private fun notification(channel: String, title: String, text: String, threadId: String?, ongoing: Boolean = false, preview: String = ""): Notification {
         val open = Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
         if (!threadId.isNullOrEmpty()) open.putExtra("openThread", threadId)
         val pending = PendingIntent.getActivity(this, (threadId ?: "").hashCode(), open, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         @Suppress("DEPRECATION")
         val builder = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, channel) else Notification.Builder(this)
-        return builder.setSmallIcon(R.drawable.ic_chat).setContentTitle(title).setContentText(text)
-            .setStyle(Notification.BigTextStyle().bigText(text)).setContentIntent(pending)
+        if (preview.isNotBlank()) {
+            builder.setSubText(title)
+                .setVisibility(Notification.VISIBILITY_PRIVATE)
+                .setPublicVersion(notification(channel, title, "Toque para abrir no Harness.", threadId))
+        }
+        return builder.setSmallIcon(R.drawable.ic_chat).setContentTitle(if (preview.isBlank()) title else text).setContentText(preview.ifBlank { text })
+            .setStyle(Notification.BigTextStyle().bigText(preview.ifBlank { text })).setContentIntent(pending)
             .setOngoing(ongoing).setAutoCancel(!ongoing).setColor(C.LAV).build()
     }
 
-    private fun post(title: String, text: String, threadId: String?) {
-        runCatching { getSystemService(NotificationManager::class.java).notify(nextId++, notification(EVENTS_CHANNEL, title, text, threadId)) }
+    private fun post(title: String, text: String, threadId: String?, preview: String = "") {
+        runCatching { getSystemService(NotificationManager::class.java).notify(nextId.getAndIncrement(), notification(EVENTS_CHANNEL, title, text, threadId, preview = preview)) }
     }
 
     private fun titleOf(threadId: String): String {
@@ -113,7 +120,7 @@ class NotifyService : Service() {
                         when {
                             line.startsWith("data:") -> data.append(line.removePrefix("data:").trim())
                             line.isEmpty() && data.isNotEmpty() -> {
-                                runCatching { JSONObject(data.toString()) }.getOrNull()?.let { event -> lastId = event.optString("id"); handle(event) }
+                                runCatching { JSONObject(data.toString()) }.getOrNull()?.let { event -> lastId = event.optString("id"); handle(event, api) }
                                 data.setLength(0)
                             }
                         }
@@ -128,7 +135,7 @@ class NotifyService : Service() {
         }
     }
 
-    private fun handle(event: JSONObject) {
+    private fun handle(event: JSONObject, api: HarnessApi) {
         // The server replays up to 500 recent events on connect; only react to new ones.
         if (eventTime(event.optString("at")) < startedAt - 5000) {
             if (event.optString("type") == "task-updated") event.optJSONObject("data")?.let { taskStatus[it.optString("id")] = it.optString("status") }
@@ -139,10 +146,21 @@ class NotifyService : Service() {
             "turn-completed" -> {
                 val threadId = data.optString("threadId")
                 if (appVisible && visibleThread == threadId) return
-                val status = data.optJSONObject("turn")?.optString("status").orEmpty()
+                val turn = data.optJSONObject("turn") ?: return
+                val status = turn.str("status")
                 val title = titleOf(threadId)
                 when (status) {
-                    "completed" -> post("Resposta pronta", title, threadId)
+                    "completed" -> postWithPreview("Resposta pronta", title, threadId, skipVisibleThread = true) {
+                        val turnId = turn.str("id")
+                        finalAnswer(turn).ifBlank {
+                            if (turnId.isBlank() || threadId.isBlank()) ""
+                            else {
+                                val history = api.call("/api/threads/${enc(threadId)}/history")
+                                val completed = history.optJSONArray("turns").objects().firstOrNull { it.str("id") == turnId }
+                                finalAnswer(completed)
+                            }
+                        }
+                    }
                     "failed" -> post("A resposta falhou", title, threadId)
                     "interrupted" -> post("Resposta interrompida", title, threadId)
                 }
@@ -159,9 +177,25 @@ class NotifyService : Service() {
                 val title = data.optString("title").ifBlank { "Execução contínua" }
                 val threadId = data.optString("threadId")
                 when (status) {
-                    "completed" -> post("Execução concluída", title, threadId)
+                    "completed" -> postWithPreview("Execução concluída", title, threadId) {
+                        val task = api.call("/api/tasks/${enc(id)}").optJSONObject("task")
+                        task?.takeIf { it.str("status") == status && it.str("updatedAt") == data.str("updatedAt") }
+                            ?.optJSONArray("segments").objects().lastOrNull()?.str("summary").orEmpty()
+                    }
                     "failed", "blocked" -> post("Execução falhou", "$title · ${data.optString("error").take(120)}", threadId)
                 }
+            }
+        }
+    }
+
+    private fun postWithPreview(
+        title: String, conversation: String, threadId: String, skipVisibleThread: Boolean = false,
+        load: () -> String,
+    ) {
+        previews.execute {
+            val preview = runCatching { notificationExcerpt(load()) }.getOrDefault("")
+            if (running && !(skipVisibleThread && appVisible && visibleThread == threadId)) {
+                post(title, conversation, threadId, preview)
             }
         }
     }
@@ -169,6 +203,29 @@ class NotifyService : Service() {
     private fun eventTime(at: String): Long = runCatching {
         SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US).apply { timeZone = TimeZone.getTimeZone("UTC") }.parse(at.take(19))!!.time
     }.getOrDefault(0L)
+}
+
+private fun finalAnswer(turn: JSONObject?): String {
+    val answers = turn?.optJSONArray("items").objects()
+        .filter { it.str("type") == "agentMessage" && it.str("text").isNotBlank() }
+    return (answers.lastOrNull { it.str("phase") == "final_answer" }
+        ?: answers.lastOrNull { it.str("phase") != "commentary" })?.str("text").orEmpty()
+}
+
+internal fun notificationExcerpt(markdown: String): String {
+    val text = markdown
+        .replace(Regex("(?ms)^ {0,3}(`{3,}|~{3,})[^\\n]*\\n.*?(?:^ {0,3}\\1[ \\t]*$|\\z)"), "")
+        .replace(Regex("!?\\[([^\\]]*)]\\([^\\r\\n)]*\\)"), "$1")
+        .replace(Regex("(?m)^\\s*(?:#{1,6}|>|[-*+]|\\d+[.)])\\s+"), "")
+        .replace(Regex("(?m)^\\s*\\|.*\\|\\s*$"), "")
+        .replace(Regex("https?://\\S+"), "")
+        .replace("**", "").replace("__", "").replace("`", "")
+        .replace(Regex("\\s+"), " ").trim()
+    val limit = 320
+    if (text.length <= limit) return text
+    val cut = text.lastIndexOf(' ', limit).takeIf { it >= limit - 40 } ?: limit
+    val end = if (text[cut - 1].isHighSurrogate()) cut - 1 else cut
+    return text.take(end).trimEnd() + "…"
 }
 
 /** Restarts notifications after the phone reboots or the app is updated, if the user enabled them. */

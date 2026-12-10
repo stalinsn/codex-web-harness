@@ -345,7 +345,7 @@ class MainActivity : Activity() {
     private fun entryScaffold(subtitle: String): Pair<LinearLayout, LinearLayout> {
         val root = ui.column().apply { setPadding(dp(24), dp(24), dp(24), dp(28)) }
         val brand = ui.column().apply { gravity = Gravity.CENTER }
-        brand.addView(ImageView(this).apply { setImageResource(R.mipmap.ic_launcher); importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO },
+        brand.addView(ImageView(this).apply { setImageResource(R.drawable.harness_icon); importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO },
             LinearLayout.LayoutParams(dp(88), dp(88)))
         brand.addView(ui.text("Codex Harness", 28f, bold = true).apply { gravity = Gravity.CENTER }, ui.lp(top = 18, bottom = 6))
         brand.addView(ui.text(subtitle, 15f, C.TX2).apply { gravity = Gravity.CENTER }, ui.lp())
@@ -481,7 +481,7 @@ class MainActivity : Activity() {
         val root = ui.column().apply { setBackgroundColor(C.BG) }
         content = FrameLayout(this)
         root.addView(content, ui.lp(MATCH, 0, 1f))
-        root.addView(View(this).apply { setBackgroundColor(0xff1c2027.toInt()) }, ui.lp(MATCH, 1))
+        root.addView(View(this).apply { setBackgroundColor(C.LINE) }, ui.lp(MATCH, 1))
         tabBar = ui.row().apply { setPadding(dp(6), dp(6), dp(6), dp(8)); setBackgroundColor(C.BG) }
         root.addView(tabBar, ui.lp())
         setContentView(root)
@@ -594,10 +594,10 @@ class MainActivity : Activity() {
         }, ui.lp(dp(40), dp(40), end = 4))
         bar.addView(ui.iconButton(R.drawable.ic_more, "Opções da conversa") { threadMenu() })
         root.addView(bar)
-        root.addView(View(this).apply { setBackgroundColor(0xff1c2027.toInt()) }, ui.lp(MATCH, 1))
+        root.addView(View(this).apply { setBackgroundColor(C.LINE) }, ui.lp(MATCH, 1))
 
         // Live strip: who answers, with which model, and what it is doing now.
-        val live = ui.row().apply { background = ui.shape(0xff161a24.toInt(), 14, 1, 0xff262c3b.toInt()); setPadding(dp(12), dp(8), dp(8), dp(8)) }
+        val live = ui.row().apply { background = ui.shape(C.PANEL, 12, 1, C.LINE); setPadding(dp(12), dp(8), dp(8), dp(8)) }
         liveDot = ui.dot(C.TX3)
         live.addView(liveDot)
         liveText = ui.text("", 12.5f, C.TX2).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END }
@@ -647,7 +647,7 @@ class MainActivity : Activity() {
         root.addView(conversationControls, ui.lp(start = 10, end = 10))
 
         // Composer
-        val box = ui.column().apply { background = ui.shape(C.PANEL, 22, 1, C.LINE2); setPadding(dp(10), dp(6), dp(10), dp(8)) }
+        val box = ui.column().apply { background = ui.shape(C.INPUT, 18, 1, C.LINE2); setPadding(dp(10), dp(6), dp(10), dp(8)) }
         composerBox = box
         composerHint = ui.text("", 11f, C.TX3).apply { visibility = View.GONE; setPadding(dp(4), dp(4), 0, 0); setOnClickListener { if (voiceStage == 3) stopRefine("Refinamento interrompido — texto mantido.") } }
         box.addView(composerHint)
@@ -1011,8 +1011,9 @@ class MainActivity : Activity() {
     private var liveLastId = ""
     private val streams = HashMap<String, StringBuilder>()
     private val streamDone = HashSet<String>()
+    private val completedLiveTurns = LinkedHashSet<String>()
     private var liveBubble: LinearLayout? = null
-    private var streamText: TextView? = null
+    private var streamBody: LinearLayout? = null
     private var liveItemId = ""
     private var liveTurnId = ""
     private var streamDrawQueued = false
@@ -1093,7 +1094,15 @@ class MainActivity : Activity() {
             "server-request", "request-resolved" -> { if (!isLocal()) readApprovals(); scheduleRefresh() }
             "thread-usage" -> readContext()
             "turn-completed" -> {
-                if (fresh) checkVoiceReplies(data.optJSONObject("turn"))
+                if (fresh) {
+                    val turn = data.optJSONObject("turn")
+                    val turnId = turn?.str("id").orEmpty()
+                    if (turnId.isNotEmpty()) {
+                        completedLiveTurns += turnId
+                        if (completedLiveTurns.size > 128) completedLiveTurns.remove(completedLiveTurns.first())
+                    }
+                    checkVoiceReplies(turn)
+                }
                 if (fresh && prefs.getBoolean("voiceReadAnswers", false) && sentByVoice.isNotEmpty() && (sentByVoice == threadId || sentByVoice == "new")) {
                     sentByVoice = ""
                     data.optJSONObject("turn")?.optJSONArray("items").objects().lastOrNull { it.str("type") == "agentMessage" && it.str("text").isNotBlank() }?.let { speak(it.str("text")) }
@@ -1105,33 +1114,56 @@ class MainActivity : Activity() {
         }
     }
 
-    /** Streams the answer as it is written: plain text now, full Markdown once the item lands in history. */
     private fun liveDelta(params: JSONObject) {
-        val itemId = params.optString("itemId").ifBlank { params.optJSONObject("item")?.optString("id").orEmpty() }
-        if (itemId.isEmpty()) return
-        if (itemId in streamDone) { scheduleRefresh(700); return }
-        streams.getOrPut(itemId) { StringBuilder() }.append(params.optString("delta"))
-        liveItemId = itemId; liveTurnId = params.optString("turnId")
+        val itemId = params.str("itemId").ifBlank { params.optJSONObject("item")?.str("id").orEmpty() }
+        val turnId = params.str("turnId")
+        val delta = params.str("delta")
+        if (itemId.isEmpty() || delta.isEmpty() || turnId in completedLiveTurns || itemId in streamDone) return
+        if (itemId !in streams && streamInHistory(allTurns(), turnId, itemId)) {
+            streamDone += itemId
+            return
+        }
+        streams.getOrPut(itemId) { StringBuilder() }.append(delta)
+        liveItemId = itemId
+        liveTurnId = turnId
         if (streamDrawQueued) return
         streamDrawQueued = true
-        clock.postDelayed({ streamDrawQueued = false; drawLiveBubble() }, 80)
+        clock.postDelayed({ streamDrawQueued = false; drawLiveBubble() }, 180)
     }
+
+    private fun streamInHistory(turns: List<JSONObject>, turnId: String, itemId: String): Boolean =
+        turns.any { turn ->
+            (turnId.isNotEmpty() && turn.str("id") == turnId &&
+                turn.str("status") in setOf("completed", "interrupted", "failed", "cancelled")) ||
+                turn.optJSONArray("items").objects().any { it.str("id") == itemId && it.str("text").isNotBlank() }
+        }
+
     private fun drawLiveBubble() {
         if (tab != TAB_CHAT || !::history.isInitialized || liveItemId.isEmpty()) return
         val text = streams[liveItemId]?.toString().orEmpty()
         if (text.isBlank()) return
         val bubble = liveBubble ?: ui.column().also { b ->
             b.addView(ui.text("Escrevendo…", 11.5f, C.LAV, bold = true), ui.lp(bottom = 4))
-            streamText = ui.text("", 15f, C.TX).also { b.addView(it) }
+            streamBody = ui.column().also { b.addView(it) }
             b.layoutParams = ui.lp(top = 4, bottom = 14)
             liveBubble = b
         }
-        streamText?.text = text
+        streamBody?.let { body ->
+            body.removeAllViews()
+            md.render(text, body, richPreviews = false)
+        }
         if (bubble.parent !== history) { (bubble.parent as? ViewGroup)?.removeView(bubble); history.addView(bubble) }
         else if (history.indexOfChild(bubble) != history.childCount - 1) { history.removeView(bubble); history.addView(bubble) }
         if (followLatest) scroll.post { scroll.scrollTo(0, (history.height - scroll.height).coerceAtLeast(0)) }
     }
-    private fun clearLiveBubble() { liveBubble?.let { (it.parent as? ViewGroup)?.removeView(it) }; liveBubble = null; streamText = null; liveItemId = "" }
+
+    private fun clearLiveBubble() {
+        liveBubble?.let { (it.parent as? ViewGroup)?.removeView(it) }
+        liveBubble = null
+        streamBody = null
+        liveItemId = ""
+        liveTurnId = ""
+    }
 
     /** Target of drawTurn and its helpers: the container of the turn being drawn. */
     private lateinit var sink: LinearLayout
@@ -1152,6 +1184,11 @@ class MainActivity : Activity() {
         val fingerprint = next + "\u0000" + turnPrints.joinToString("\u0001")
         updateLive()
         if (pendingConfirmed) { pendingConfirmed = false; clearPendingMessage() }
+        if (liveItemId.isNotEmpty() && streamInHistory(turns, liveTurnId, liveItemId)) {
+            streamDone += liveItemId
+            streams.remove(liveItemId)
+            clearLiveBubble()
+        }
         if (fingerprint == rendered && (liveBubble == null || liveBubble?.parent === history)) return
         rendered = fingerprint
         val previousHeight = history.height
@@ -1197,15 +1234,6 @@ class MainActivity : Activity() {
         // The optimistic bubble disappears once the server shows the message.
         if (pendingBubble != null && turns.any { t -> t.optJSONArray("items").objects().any { it.str("type") == "userMessage" && it.optJSONArray("content").objects().any { c -> c.str("text").trim() == pendingText } } }) pendingBubble = null
         pendingBubble?.let { wanted += it }
-        if (liveItemId.isNotEmpty()) {
-            val landed = turns.any { t -> t.optJSONArray("items").objects().any { it.str("id") == liveItemId && it.str("text").isNotBlank() } }
-            val last = turns.lastOrNull()
-            val finished = last != null && liveTurnId.isNotEmpty() && last.str("id") == liveTurnId && last.str("status") != "inProgress"
-            // Claude's streamed item ids differ from the saved ones: once no turn is running, the
-            // saved answer is on screen and the live bubble must go (it duplicated the final answer).
-            val idle = last == null || last.str("status") != "inProgress"
-            if (landed || finished || idle) { streamDone += liveItemId; streams.remove(liveItemId); clearLiveBubble() }
-        }
         liveBubble?.let { wanted += it }
         if (turns.isEmpty() && pendingBubble == null) wanted += ui.text("Sem mensagens ainda.", 14f, C.TX3).apply { layoutParams = ui.lp(top = 30) }
         // Reconcile children in place: unchanged turns keep their views (no Markdown/image rebuild).

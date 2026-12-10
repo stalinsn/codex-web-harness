@@ -13,8 +13,8 @@ android {
         applicationId 'br.com.nyxrooms.harness'
         minSdk 26
         targetSdk 34
-        versionCode 53
-        versionName '4.22'
+        versionCode 55
+        versionName '4.24'
     }
     signingConfigs {
         if (signing.storeFile) {

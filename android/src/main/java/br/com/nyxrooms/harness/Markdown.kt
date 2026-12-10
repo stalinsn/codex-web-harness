@@ -28,7 +28,7 @@ class Markdown(
     private val htmlLink = Regex("""\[([^\]]+)]\(\s*<?((?:file://)?/home/[^)>\s]+\.html?)>?\s*\)""")
     private val inlineImage = Regex("""!\[([^\]]*)]\(\s*<?((?:file://)?/home/[^)>\s]+\.(?:png|jpe?g|webp|gif))>?\s*\)""", RegexOption.IGNORE_CASE)
 
-    fun render(source: String, target: LinearLayout, size: Float = 15f) {
+    fun render(source: String, target: LinearLayout, size: Float = 15f, richPreviews: Boolean = true) {
         val lines = source.replace("\r\n", "\n").split("\n")
         var i = 0
         val paragraph = mutableListOf<String>()
@@ -64,19 +64,19 @@ class Markdown(
                     target.addView(tableBlock(table), kit.lp(bottom = 8))
                     continue
                 }
-                image.matches(trimmed) -> {
+                richPreviews && image.matches(trimmed) -> {
                     flush()
                     val m = image.find(trimmed)!!
                     target.addView(thumbnail(localPath(m.groupValues[2]), m.groupValues[1]), kit.lp(WRAP, WRAP, bottom = 8))
                 }
-                trimmed.contains("![") && inlineImage.containsMatchIn(trimmed) -> {
+                richPreviews && trimmed.contains("![") && inlineImage.containsMatchIn(trimmed) -> {
                     // Several images on one line: a horizontal strip of thumbnails.
                     flush()
                     val strip = kit.row()
                     for (m in inlineImage.findAll(trimmed)) strip.addView(thumbnail(localPath(m.groupValues[2]), m.groupValues[1], small = true), kit.lp(WRAP, WRAP, end = 8))
                     target.addView(HorizontalScrollView(kit.a).apply { isHorizontalScrollBarEnabled = false; addView(strip) }, kit.lp(bottom = 8))
                 }
-                htmlLink.containsMatchIn(trimmed) && htmlLink.find(trimmed)!!.value.length >= trimmed.length - 2 -> {
+                richPreviews && htmlLink.containsMatchIn(trimmed) && htmlLink.find(trimmed)!!.value.length >= trimmed.length - 2 -> {
                     flush()
                     val m = htmlLink.find(trimmed)!!
                     target.addView(previewCard(localPath(m.groupValues[2]), m.groupValues[1]), kit.lp(bottom = 8))
